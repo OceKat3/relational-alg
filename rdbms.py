@@ -2034,8 +2034,8 @@ class SQL:
     @dataclass
     class TableName(SQLNode):
         original_name: str
-        rename: str | None = None
         table: Table
+        rename: str | None = None
         def typecheck(self) -> Table:
 
             db = ExecutionContext.database()
@@ -2401,19 +2401,19 @@ def match_attribute_name_to_tuples(attribute_name:str, bound_tuples:list[BoundTu
 #     operation = compute
 
 
-@dataclass
-class BinaryRelationalExpression(RelationExpression):
-    left:RelationExpression
-    right:RelationExpression
+# @dataclass
+# class BinaryRelationalExpression(RelationExpression):
+#     left:RelationExpression
+#     right:RelationExpression
 
-    def operation(self, r1:Relation, r2:Relation) -> Relation:
-        raise NotImplementedError()
+#     def operation(self, r1:Relation, r2:Relation) -> Relation:
+#         raise NotImplementedError()
 
-    def eval(self, *a, **kwa) -> Relation:
-        return self.operation(
-            self.left.eval(*a, **kwa),
-            self.right.eval(*a, **kwa)
-        )
+#     def eval(self, *a, **kwa) -> Relation:
+#         return self.operation(
+#             self.left.eval(*a, **kwa),
+#             self.right.eval(*a, **kwa)
+#         )
 
 def strip_table_prefixes(relation:Relation) -> Relation :
     stripped = Relation(
