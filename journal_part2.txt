@@ -800,3 +800,58 @@ with temporary columns its like:
 project(only the cols we actually wanted) . limit(n) . order(cols) . select(having cols) . aggregate(cols, cols+orderby+having) . select(phi1) . select(theta)  (cross (scan table) (scan othertable))
 
 so i only need to make temporary columns for select and order, and then need to add an extra projection at the end to get rid of the temporary columns
+
+
+
+i am realizing now that my name resolution system SUCKS and it's rearing its ugly head again 
+
+specifically for the case of doing a self join, for example:
+
+SELECT employees.name 
+FROM employees 
+JOIN employees AS managers ON employees.mid = managers.id
+
+right now, relations just output 'anonymous' schemas, i.e. a list of column names, but obviously this won't work here.
+
+the result of emoployees cross managers is (name, id, mid, name, id, mid)
+when really something more useful would be, for example:
+(employees.name, employees.id ... managers.name ....)
+
+here's a plan:
+
+- ScanTable returns qualified names, i.e. the tablename is included in the ColDef.col e.g. ('employees.id', int)
+- Attributes get a resolve_anonymous function which does all the logic for handling a list of qualified names like this, without any Table objects in existence
+- Attributes also should have an anonymous_name property which is either self.table+'.'+self.col or self.col
+
+It runs!!!!!!!!!!!!!
+
+SELECT name FROM employees WHERE managerid=2;
+
+ComputeProjectRename(
+    output=[SQL.Attribute(col='name', table='employees')],
+    schema_cache=[('name', ('varchar', 64))],
+    operand=Select(
+        predicate=Eq(
+            left=Attribute(col='managerid',table='employees'),
+            right=ScalarLiteral(val=2, sqltype=<class 'int'>)
+        ),
+        operand=ScanTable(
+            table=Table(
+                name='employees',
+                schema=[
+                    ('eid', 'int'),
+                    ('managerid', 'int'),
+                    ('name', ('varchar', 64))
+                ]
+            ),
+            original_name='employees'
+        )
+    )
+)
+
+does it make sense? looks like it..... scan from employees, and then select where managerid=2, and then project to the name column. Does calling .schema() work?
+
+[('name', ('varchar', 64))]
+
+easy peasy wow
+

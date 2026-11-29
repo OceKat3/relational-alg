@@ -1489,6 +1489,18 @@ class Expr:
             pass
 
     @dataclass
+    class Booleanify(BooleanExpression):
+        operand: SQL.Attribute
+        def eval(self, *a, **kwa) -> bool:
+            return bool(self.operand.eval())
+        def typecheck(self) -> type[bool]:
+            raise NotImplementedError()
+        def selectivity(self) -> float:
+            pass
+
+
+
+    @dataclass
     class BinaryScalarExpression(ScalarExpression):
         left:Expr.ScalarExpression
         right:Expr.ScalarExpression
@@ -1695,7 +1707,7 @@ class SQL:
             raise NotImplementedError()
 
         def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy :
-            raise NotImplementedError()
+            raise NotImplementedError(self.__class__.__name__)
 
     @dataclass
     class ChainStatements(SQLNode):
@@ -1875,29 +1887,44 @@ class SQL:
                 # create a temporary column the the predicate in HAVING
                 # create temporary columns for everything in ORDER BY
 
-                tmp_having:tuple[SQL.Select.Item | SQL.Attribute, Table.ColDef] | None = None
-                if self.having :
+                # this sucks this is awful spaghetti code and i should not be mutating state
+                # but itsl ike oprobably idempotent........
+
+                tmp_having:tuple[Expr.BooleanExpression, Table.ColDef] | None = None
+                if self.having and not isinstance(self.having, SQL.Attribute):
                     tmpname = f' _temp_HAVING{id(self.having)}'
                     tmp_having = (
-                        SQL.Select.Item(self.having, tmpname), #type: ignore 
+                        self.having,
                         Table.ColDef(tmpname, bool)
                     ) 
-                    self.having = SQL.Attribute(tmpname) #type: ignore
+                    self.having = Expr.Booleanify(SQL.Attribute(tmpname))
 
 
-                tmp_orderby:list[SQL.Select.Item] = []
+                tmp_orderby:list[tuple[Expr.ScalarExpression, Table.ColDef]] = []
                 if self.order_by :
-                    for item in self.order_by :
-                        tmpname = f' _temp_ORDERBY{id(item)}'
+                    assert len(self.order_by) == len(self.typecheck_result.order_by_typechecks)
+                    for item, sqltype in zip(self.order_by, self.typecheck_result.order_by_typechecks) :
+                        if isinstance(item.expr, SQL.Attribute) : continue
 
-                        item.expr
+                        tmpname = f' _temp_ORDERBY_{item.order}_{id(item)}'
+                        tmp_orderby.append((
+                            item.expr,
+                            Table.ColDef(tmpname, sqltype)
+                        ))
+                        item.expr = SQL.Attribute(tmpname)
 
                 relation = RelationalAlgebra.Aggregate(
                     operand=relation,
-                    by=list(zip(self.group_attributes or [], self.typecheck_result.groupby_attribute_typechecks)),
+                    by=self.group_attributes or [],
                     having=tmp_having,
                     orderby=tmp_orderby,
                 )
+
+                if self.having is not None :
+                    relation = RelationalAlgebra.Select(
+                        predicate=self.having,
+                        operand=relation
+                    )
 
                 if self.order_by is not None:
                     relation = RelationalAlgebra.OrderBy(
@@ -2168,13 +2195,17 @@ class SQL:
         def typecheck(self) -> Table:
 
             db = ExecutionContext.database()
-            table = db.get_table_by_name(self.original_name)
-            if not table:
+            self.table = db.get_table_by_name(self.original_name)
+            if not self.table:
                 raise TypeError(f"table {self.original_name} does not exist")
-            return Table(self.rename or table.name, table.schema)
+            return Table(self.rename or self.table.name, self.table.schema)
             
         @property
         def name(self) -> str: return self.rename or self.original_name 
+
+        def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
+            assert self.table
+            return RelationalAlgebra.ScanTable(self.table, self.original_name)
 
     @dataclass
     class SetOperator(SQLNode):
@@ -2232,9 +2263,6 @@ class RelationalAlgebra:
         def schema(self) -> list[Table.ColDef]:
             raise NotImplementedError()
 
-    class ReturnsNamedSchema(RelationalGuy):
-        pass
-
     @dataclass
     class ReturnLast(RelationalGuy):
         statements: list[RelationalAlgebra.RelationalGuy]
@@ -2289,9 +2317,9 @@ class RelationalAlgebra:
     @dataclass
     class Aggregate(RelationalGuy):
         by: list[SQL.Attribute]
-        # the aggregate class does the calculation for having and orderby, will store the results with temporary columns
+        # the aggregate class needs to do the calculation for having and orderby, will store the results with temporary columns
         # then the corresponding select and orderby guys will use temporary column names
-        having: tuple[Expr.BooleanExpression, Table.ColDef] | none
+        having: tuple[Expr.BooleanExpression, Table.ColDef] | None
         orderby: list[tuple[Expr.ScalarExpression, Table.ColDef]]
         operand: RelationalAlgebra.RelationalGuy
 
@@ -2302,7 +2330,7 @@ class RelationalAlgebra:
             out_schema = []
             out_schema += [schema_find_assert(child_schema, attribute.col) for attribute in self.by]
             if self.having:
-                out_schema += self.having[1]
+                out_schema += [self.having[1]]
             out_schema += [x[1] for x in self.orderby]
             
             return out_schema
@@ -2311,12 +2339,16 @@ class RelationalAlgebra:
     class Cross(RelationalGuy):
         left: RelationalAlgebra.RelationalGuy
         right: RelationalAlgebra.RelationalGuy
+        def schema(self):
+            return self.left.schema() + self.right.schema()
 
     @dataclass
     class NaturalJoin(RelationalGuy):
         left: RelationalAlgebra.RelationalGuy
         right: RelationalAlgebra.RelationalGuy
         shared_cols: list[Table.ColDef]
+        def schema(self):
+            return self.left.schema() + self.right.schema()
 
     class Insert():
         pass

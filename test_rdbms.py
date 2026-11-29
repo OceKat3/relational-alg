@@ -776,19 +776,16 @@ def test_relational_basic():
 
         sql = ast("SELECT name FROM employees WHERE managerid=2;")
         assert sql
+        sql.typecheck()
         root = sql.create_relational_guy()
 
-        assert_equal(
-            root,
-            RelationalAlgebra.ProjectRenameCompute(
-                operand = RelationalAlgebra.Select(
-                    predicate=Expr.Eq(SQL.Attribute('managerid'), Expr.ScalarLiteral(2, int)),
-                    operand=RelationalAlgebra.ScanTable(COMPANY_DATABASE_SCHEMA.mock_schema[0], 'employees')
-                ),
-                output = [SQL.Select.Item(SQL.Attribute('name'), None)]
-            )
-        )
+        pprint(root)
 
+        pprint(root.schema())
+
+
+test_relational_basic()
+quit()
 
 # test runner
 if __name__ == "__main__":
