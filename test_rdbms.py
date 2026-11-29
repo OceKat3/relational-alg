@@ -22,6 +22,7 @@ COMPANY_DATABASE_SCHEMA = MockDatabaseSchemaOnly.from_tables(
         ("eid", int),
         ("managerid", int),
         ("name", ("varchar", 64)), 
+        ("salary", int)
     ],
     employee_departments=[
         ("eid", int),
@@ -772,16 +773,25 @@ from rdbms import RelationalAlgebra, Expr, SQL
 import rdbms
 def test_relational_basic():
 
-    with ExecutionContext.cur_database.set(COMPANY_DATABASE_SCHEMA) :
+    documents = [
+        "SELECT name FROM employees WHERE managerid=2;",
+        "SELECT MAX(eid) AS maxid AGGREGATE FROM employees;",
+        "SELECT MAX(salary) AS maxsalary FROM employees GROUP BY managerid;",
+        "SELECT MAX(employees.salary) AS maxsalary, COUNT(*) AS n FROM employees JOIN employees AS managers ON employees.managerid=managers.eid GROUP BY employees.managerid HAVING MIN(employees.salary)>10000;"
+    ]
 
-        sql = ast("SELECT name FROM employees WHERE managerid=2;")
-        assert sql
-        sql.typecheck()
-        root = sql.create_relational_guy()
+    for document in documents:
+        with ExecutionContext.cur_database.set(COMPANY_DATABASE_SCHEMA) :
+            print(document)
 
-        pprint(root)
+            sql = ast(document)
+            assert sql
+            sql.typecheck()
+            root = sql.create_relational_guy()
 
-        pprint(root.schema())
+            pprint(root)
+
+            pprint(root.schema())
 
 
 test_relational_basic()

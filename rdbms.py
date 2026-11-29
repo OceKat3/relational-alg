@@ -1890,6 +1890,7 @@ class SQL:
                 # this sucks this is awful spaghetti code and i should not be mutating state
                 # but itsl ike oprobably idempotent........
 
+
                 tmp_having:tuple[Expr.BooleanExpression, Table.ColDef] | None = None
                 if self.having and not isinstance(self.having, SQL.Attribute):
                     tmpname = f' _temp_HAVING{id(self.having)}'
@@ -1899,6 +1900,20 @@ class SQL:
                     ) 
                     self.having = Expr.Booleanify(SQL.Attribute(tmpname))
 
+                tmp_select:list[tuple[Expr.ScalarExpression, Table.ColDef]] = []
+                assert len(self.typecheck_result.real_items) == len(self.typecheck_result.out_cols)
+                for item, out_col in zip(self.typecheck_result.real_items, self.typecheck_result.out_cols) :
+                    if isinstance(item, SQL.Attribute) : continue
+                    if isinstance(item.value, SQL.Attribute) : continue
+
+                    sqltype = out_col.type
+
+                    tmpname = f' _temp_SELECT_{item.name}_{id(item)}'
+                    tmp_select.append((
+                        item.value,
+                        Table.ColDef(tmpname, sqltype)
+                    ))
+                    item.value = SQL.Attribute(tmpname)
 
                 tmp_orderby:list[tuple[Expr.ScalarExpression, Table.ColDef]] = []
                 if self.order_by :
@@ -1916,6 +1931,7 @@ class SQL:
                 relation = RelationalAlgebra.Aggregate(
                     operand=relation,
                     by=self.group_attributes or [],
+                    select_items=tmp_select,
                     having=tmp_having,
                     orderby=tmp_orderby,
                 )
@@ -2155,13 +2171,15 @@ class SQL:
                     for table in tables
                     for col in table.schema
                 ]
-                raise TypeError(f"{self.col} could not be found in this context (available: {available_attributes})")
-            raise TypeError(f"{self.col} is ambiguous in this context ({', '.join(f"{table.name}.{col.name}" for table,col in resolutions)})")
+                raise TypeError(f"'{self.anonymous_name}' could not be found in this context (available: {available_attributes})")
+            raise TypeError(f"'{self.anonymous_name}' is ambiguous in this context ({', '.join(f"{table.name}.{col.name}" for table,col in resolutions)})")
         
         @property
         def anonymous_name(self):
-            return f'{self.table}.{self.col}'
-
+            if self.table: 
+                return f'{self.table}.{self.col}'
+            return self.col
+        
         def resolve_anonymous(self, cols:list[Table.ColDef]) -> tuple[int, Table.ColDef]:
             assert '.' not in self.col
 
@@ -2263,6 +2281,9 @@ class RelationalAlgebra:
         def schema(self) -> list[Table.ColDef]:
             raise NotImplementedError()
 
+        def to_executable(self) -> Executor.TupleIterator :
+            raise NotImplementedError()
+
     @dataclass
     class ReturnLast(RelationalGuy):
         statements: list[RelationalAlgebra.RelationalGuy]
@@ -2286,6 +2307,8 @@ class RelationalAlgebra:
     class Select(RelationalGuy):
         predicate: Expr.BooleanExpression
         operand: RelationalAlgebra.RelationalGuy
+        def schema(self):
+            return self.operand.schema()
 
     @dataclass
     class ComputeProjectRename(RelationalGuy):
@@ -2293,12 +2316,22 @@ class RelationalAlgebra:
         schema_cache: list[Table.ColDef]
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
+            child_schema = self.operand.schema()
+
             return self.schema_cache
 
     @dataclass
     class RenameRelation(RelationalGuy):
         name: str
         operand: RelationalAlgebra.RelationalGuy
+        def schema(self):
+            return [
+                Table.ColDef(
+                    self.name + '.' + col.name.split('.')[-1],
+                    col.type
+                )
+                for col in self.operand.schema()
+            ]
 
     @dataclass
     class OrderBy(RelationalGuy):
@@ -2317,18 +2350,21 @@ class RelationalAlgebra:
     @dataclass
     class Aggregate(RelationalGuy):
         by: list[SQL.Attribute]
-        # the aggregate class needs to do the calculation for having and orderby, will store the results with temporary columns
+        # the aggregate class needs to do the calculation for select, having and orderby, will store the results with temporary columns
         # then the corresponding select and orderby guys will use temporary column names
+        select_items: list[tuple[Expr.ScalarExpression, Table.ColDef]]
         having: tuple[Expr.BooleanExpression, Table.ColDef] | None
         orderby: list[tuple[Expr.ScalarExpression, Table.ColDef]]
         operand: RelationalAlgebra.RelationalGuy
 
-        # schema cols are: self.by, self.having, self.orderby
+        # schema cols are: self.by, self.select_items, self.having, self.orderby
         def schema(self):
             child_schema = self.operand.schema()
 
             out_schema = []
+
             out_schema += [schema_find_assert(child_schema, attribute.col) for attribute in self.by]
+            out_schema += [x[1] for x in self.select_items]
             if self.having:
                 out_schema += [self.having[1]]
             out_schema += [x[1] for x in self.orderby]
@@ -2350,12 +2386,15 @@ class RelationalAlgebra:
         def schema(self):
             return self.left.schema() + self.right.schema()
 
-    class Insert():
-        pass
-    class DropTable():
-        pass
-    class Analyze():
-        pass
+    class Insert(RelationalGuy):
+        def schema(self):
+            return []
+    class DropTable(RelationalGuy):
+        def schema(self):
+            return []
+    class Analyze(RelationalGuy):
+        def schema(self):
+            return []
 
 
 class Executor:
@@ -2365,6 +2404,9 @@ class Executor:
         def tuples(self) -> Generator[tuple]:
             raise NotImplementedError()
 
+    class Scan:
+        pass
+
     @dataclass
     class InsertInto:
         tablename: str
@@ -2373,9 +2415,6 @@ class Executor:
     @dataclass
     class CreateTable:
         table: Table
-
-    class Scan:
-        pass
 
 
             
@@ -3618,21 +3657,21 @@ class SqlTreeReducer:
 from pprint import pprint
 
 if __name__ == "__main__" :
-
+    pass
     # document = "SELECT a, count(b) AS num_b FROM c, d INNER JOIN (SELECT h FROM k) AS e ON e.a=c.a WHERE TRUE GROUP BY A, B HAVING MAX(A)>0 LIMIT 5"
     # document = "SELECT * from a,b,c,d"
-    document = "SELECT 1;"
-    tokens = list(tokenizer(document))
+    # document = "SELECT 1;"
+    # tokens = list(tokenizer(document))
 
-    recognizer = Recognizer(document=tokens, real_string_input=document, grammar=sql_grammar)
-    recognizer.earley_recognize()
+    # recognizer = Recognizer(document=tokens, real_string_input=document, grammar=sql_grammar)
+    # recognizer.earley_recognize()
 
-    parser = Parser(items = recognizer.state_sets, document=recognizer.document)    
-    parse_tree = parser.create_tree()
+    # parser = Parser(items = recognizer.state_sets, document=recognizer.document)    
+    # parse_tree = parser.create_tree()
 
-    parse_tree.prettyprint(simple=True)
+    # parse_tree.prettyprint(simple=True)
 
-    sql_ast = SqlTreeReducer.ast(parse_tree)
+    # sql_ast = SqlTreeReducer.ast(parse_tree)
 
-    pprint(sql_ast)
-    sql_ast.typecheck()
+    # pprint(sql_ast)
+    # sql_ast.typecheck()

@@ -855,3 +855,74 @@ does it make sense? looks like it..... scan from employees, and then select wher
 
 easy peasy wow
 
+that's really encouraging, i'm so happy to even be generating relational algebra at all. tiem to test on an aggregated query
+
+I'm also really pleasantly surprised with how readable the error messages are (like yeah i wrote them)
+
+TypeError: id could not be found in this context (available: ['employees.eid', 'employees.managerid', 'employees.name', 'employees.salary'])
+
+
+
+Well, here is a mistake:
+
+SELECT MAX(salary) AS maxsalary FROM employees GROUP BY managerid;
+ComputeProjectRename(output=[Item(value=Max(operand=Attribute(col='salary',
+                                                              table='employees')),
+                                  rename='maxsalary')],
+                     schema_cache=[('maxsalary', 'int')],
+                     operand=Aggregate(by=[Attribute(col='managerid',
+                                                     table='employees')],
+                                       having=None,
+                                       orderby=[],
+                                       operand=ScanTable(table=Table(name='employees',
+                                                                     schema=[('eid', 'int'),
+                                                                             ('managerid', 'int'),
+                                                                             ('name', ('varchar', 64)),
+                                                                             ('salary', 'int')]),
+                                                         original_name='employees')))
+[('maxsalary', 'int')]
+
+ComputeProjectRename has no way of calculating the Max aggregate function... looks like I also need to make temporary columns for everything in Select.items. Shouldn't be too hard since I have the framework
+
+
+SELECT MAX(salary) AS maxsalary FROM employees GROUP BY managerid;
+ComputeProjectRename(
+    output=[
+        Item(value=Attribute(
+            col=' _temp_SELECT_maxsalary_125597150956432', table=None),
+            rename='maxsalary'
+        )
+    ],
+    schema_cache=[('maxsalary', 'int')],
+    operand=Aggregate(
+        by=[Attribute(col='managerid', table='employees')],
+        select_items=[
+            (
+                Max(operand=Attribute(col='salary', table='employees')),
+                (' _temp_SELECT_maxsalary_125597150956432', 'int')
+            )
+        ],
+        having=None,
+        orderby=[],
+        operand=ScanTable(table=Table(
+            name='employees',
+            schema=[
+                ('eid', 'int'),
+                ('managerid', 'int'),
+                ('name', ('varchar', 64)),
+                ('salary', 'int')
+            ]),
+            original_name='employees'
+        )
+    )
+)
+[('maxsalary', 'int')]
+
+I wish prettyprint formatted stuff like this... it takes me a few min to format these outputs correctly. Does this look correct?
+
+Aggregate by managerid, return managerid and the temporary column, then project onto just the temporary column and rename to maxsalary, makes sense, the schema check works out
+
+One problem is that the schema has a ton of caching, so i couldn't tell that Select never even had schema() implemented... maybe this will cause problems when I implement the optimizer?
+
+right now i'm really happy that SQL to relational algebra works, so i just want to get everything hooked up end to end with some kind of PhysicalPlan class, and run actual queries on actual data, write some end to end tests, and leave the optimizer for some extra time i have at the end of the day
+
