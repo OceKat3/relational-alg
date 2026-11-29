@@ -746,3 +746,57 @@ hmm okay i've been messing around with this example and I'm a little more convin
 
 
 I also just had the idea of, at the cost of adding even more complexity, creating a "TypecheckResult" object in a few of the SQL nodes... i'm having a problem where the nodes are dataclasses and they have to have a bunch of default None attributes, which sucks. In the process of typechecking, SQL.Select caches a buuuunch of stuff... but typechecking either done or it isn't, so the cached results of typechecking should be one entire object which either exists or doesn't.... that also adds more complexity tho. Weeeellll, dataclass is not that hard to write.
+
+
+
+
+
+Wow, this week has been really hard, and now this is literally the last day I can possibly work on this assignment. I am caffeinated and i will be working until i fall asleep!!! Today I need to:
+
+- convert SQL to relational algebra (i think i got it, i did some examples on a whiteboard)
+
+- optimize relational algebra, scary
+    - use a DefaultStatistics object for now
+
+- collect real db statistics and use it for optimization
+
+- ???????????
+
+- write tests for everything
+
+
+
+the RA expression for a select statement with all the bells and whistles is:
+
+SELECT cols, computes FROM table JOIN othertable ON theta WHERE phi1 GROUP BY cols HAVING phi2 ORDER BY cols LIMIT n
+
+with the function concatenation operator :
+
+limit(n) . order(cols) . aggregate(cols, computes, having phi2) . select(phi1) . select(theta)  (cross (scan table) (scan othertable))
+
+a query without aggregation:
+
+SELECT cols, computes FROM table JOIN othertable ON theta WHERE phi ORDER BY cols LIMIT n
+
+projectAndCompute(cols, computes) . limit(n) . order(cols) . select(phi) . select(theta)  (cross (scan table) (scan othertable))
+
+no time to wastee, i gotta go implement this. i already have the innermost part done (cross and selection)
+
+Turns out my orderby was fucked up and didnt have support for ASC/DESC in the grammar... fixing that as well while I can
+
+
+
+Okay okay, upon further thought, this RA expression is messed up:
+limit(n) . order(cols) . aggregate(cols, computes, having phi2) . select(phi1) . select(theta)  (cross (scan table) (scan othertable))
+
+order by depends on expressions, not on cols right now. I could change orderby to use cols and make my life easier... 
+the problem i'm thinking of is that, when aggregating, you might want to order by MAX(a) or something, so orderby is going to have an aggregated operator inside that aggregate needs to know about...
+
+I'm really trying to avoid making temporary columns for intermediate results in the aggregate query, but maybe that's what i have to do. With temporary columns, I could also the select for HAVING outside of aggregate too.....
+Yeah, temporary columns are added complexity but I think i gotta do it
+
+with temporary columns its like:
+
+project(only the cols we actually wanted) . limit(n) . order(cols) . select(having cols) . aggregate(cols, cols+orderby+having) . select(phi1) . select(theta)  (cross (scan table) (scan othertable))
+
+so i only need to make temporary columns for select and order, and then need to add an extra projection at the end to get rid of the temporary columns

@@ -357,7 +357,16 @@ sql_grammar:grammartype = {
 
     "having": [[sql_keyword('HAVING'), "boolean_expression"]],
 
-    "orderby": [[sql_keyword('ORDER'), sql_keyword('BY'), "scalar_expression_list"]],
+    "orderby": [
+        [sql_keyword('ORDER'), sql_keyword('BY'), "orderby_item_list"]
+    ],
+    "orderby_item": [
+        ["scalar_expression"],
+        ["scalar_expression", sql_keyword('ASC')],
+        ["scalar_expression", sql_keyword('DESC')],
+    ],
+    **listify_nonterminal("orderby_item"),
+
     "limit": [[sql_keyword('LIMIT'), "number"]],
 
     "binary_relational_operator": [
@@ -476,6 +485,9 @@ class Table:
                 return self.__repr__() == other.__repr__()
             else :
                 return False
+
+    def anonymous_coldefs(self):
+        return [Table.ColDef(f'{self.name}.{c.name}', c.type) for c in self.schema]
 
 
 
@@ -672,6 +684,10 @@ class CacheItem(Generic[LRU_KEY, LRU_VALUE]):
 
 class LRUCache(Generic[LRU_KEY, LRU_VALUE]):
 
+    misses: int = 0
+    evictions: int = 0
+    hits: int = 0
+
     most_recently_used: CacheItem[LRU_KEY, LRU_VALUE] | None = None
     least_recently_used: CacheItem[LRU_KEY, LRU_VALUE] | None = None
     cache_index: dict[LRU_KEY, CacheItem[LRU_KEY, LRU_VALUE]]
@@ -694,9 +710,11 @@ class LRUCache(Generic[LRU_KEY, LRU_VALUE]):
     def get(self, key:LRU_KEY) -> LRU_VALUE | None:
         
         if key in self.cache_index :
+            self.hits += 1
             node = self.cache_index[key]
             self.move_to_front(node)
             return node.data
+        self.misses += 1
         return None
 
     def rawget(self, key:LRU_KEY) -> LRU_VALUE | None :
@@ -711,7 +729,9 @@ class LRUCache(Generic[LRU_KEY, LRU_VALUE]):
             node = self.cache_index[key]
             old_data = node.data
             node.data = val
+            self.hits += 1
         else :
+            self.misses += 1
             if len(self) < self.cache_size_limit :
                 node = CacheItem[LRU_KEY, LRU_VALUE](data=val, key=key)
             else :
@@ -722,6 +742,7 @@ class LRUCache(Generic[LRU_KEY, LRU_VALUE]):
                 del self.cache_index[node.key]
                 node.data = val
                 node.key = key
+                self.evictions += 1
 
         self.move_to_front(node)
         self.cache_index[key] = node
@@ -1702,7 +1723,7 @@ class SQL:
         where: Expr.BooleanExpression | None = None
         group_attributes: list[SQL.Attribute] | None = None
         having: Expr.BooleanExpression | None = None
-        order_by: list[Expr.ScalarExpression] | None = None
+        order_by: list[OrderByItem] | None = None
         limit: int | None = None
         aggregated: bool = False
 
@@ -1712,11 +1733,21 @@ class SQL:
         class TypecheckResult:
             out_cols: list[Table.ColDef]
             tables_in_context: list[Table]
+            real_items: list[SQL.Select.Item | SQL.Attribute]
+
+            order_by_typechecks: list[type[int] | type[float] | type[str] | t_varchar]
+            groupby_attribute_typechecks: list[type[int] | type[float] | type[str] | t_varchar]
+
+        @dataclass
+        class OrderByItem:
+            expr: Expr.ScalarExpression
+            order: Literal['ASC'] | Literal['DESC'] = 'ASC'
+
         
         @dataclass
         class Item:
             value: Expr.ScalarExpression
-            rename: str | None
+            rename: str | None = None
             def typecheck(self) -> Table.ColDef:
                 if isinstance(self.value, SQL.Attribute) :
                     return Table.ColDef(self.rename or self.value.col, self.value.typecheck())
@@ -1731,7 +1762,7 @@ class SQL:
                 return self.value.col
 
         def typecheck(self) -> list[Table.ColDef]:
-
+            
             self.aggregated = self.aggregated or self.group_attributes is not None
             if not self.aggregated :
                 assert self.having is None, f"cannot use HAVING without a GROUP BY"
@@ -1754,12 +1785,13 @@ class SQL:
                     raise TypeError(f"table name not unique: {joinee_table.name}")
                 tables_in_context.append(joinee_table)
 
-
+            real_items:list[SQL.Select.Item|SQL.Attribute] = []
+            order_by_typechecks = []
+            groupby_attribute_typechecks = []
             with SQLContext.tables_in_scope(*tables_in_context) :
                 if self.where : self.where.typecheck()
 
-                for a in self.group_attributes or [] :
-                    a.typecheck()
+                groupby_attribute_typechecks = [a.typecheck() for a in self.group_attributes or []]
 
                 for join in self.from_joins or [] :
                     join.typecheck()
@@ -1768,15 +1800,19 @@ class SQL:
                     with SQLContext.in_aggregate_query.set(self.aggregated) :
                         out_cols:list[Table.ColDef] = []
                         def add_select_item(new_col:Table.ColDef):
+                            ###### crazy important!!!!! output names are unique and unqualified!!!!!!!!!
                             if any(c for c in out_cols if c.name == new_col.name) :
                                 raise TypeError(f"SELECT output contains ambiguous columns: {new_col.name}. Use AS to disambiguate")
                             out_cols.append(new_col)
+                            
                         
                         if self.items == '*' :
                             for table in tables_in_context :
                                 for col in table.schema :
-                                    add_select_item(col) 
-                        else:                
+                                    add_select_item(col)
+                            real_items = [self.Item(SQL.Attribute(col.name)) for col in out_cols]
+
+                        else:
                             for item in self.items :
                                 if isinstance(item, self.Item) :
                                     add_select_item(item.typecheck())
@@ -1784,44 +1820,126 @@ class SQL:
                                     add_select_item(Table.ColDef(item.col, item.typecheck()))
                                 else:
                                     raise TypeError("not a valid select item??", item)
-                        
+                            real_items = [*self.items]
+
+                        if self.order_by :
+                            order_by_typechecks = [order_item.expr.typecheck() for order_item in self.order_by]
+
                         if self.having: 
                             self.having.typecheck()
                     
-            self.typecheck_result = self.TypecheckResult(out_cols, tables_in_context)
+            self.typecheck_result = self.TypecheckResult(
+                out_cols, 
+                tables_in_context, 
+                real_items, 
+                order_by_typechecks,
+                groupby_attribute_typechecks
+            )
             return out_cols
 
         def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
-            source_relation: RelationalAlgebra.RelationalGuy | None = None
+            assert self.typecheck_result, 'cannot make relational guy without typechecking first'
+
+            relation: RelationalAlgebra.RelationalGuy | None = None
 
             if self.from_table :
-                source_relation = self.from_table.create_relational_guy()
+                relation = self.from_table.create_relational_guy()
 
                 for join in self.from_joins or [] :
                     if isinstance(join, SQL.CommaJoin) :
                         assert join.cols_in_common
-                        source_relation = RelationalAlgebra.NaturalJoin(
-                            left=source_relation,
+                        relation = RelationalAlgebra.NaturalJoin(
+                            left=relation,
                             right=join.joinee.create_relational_guy(),
                             shared_cols=join.cols_in_common
                         )
                     else :
-                        source_relation = RelationalAlgebra.Select(
+                        relation = RelationalAlgebra.Select(
                             predicate=join.on,
                             operand=RelationalAlgebra.Cross(
-                                left=source_relation,
+                                left=relation,
                                 right=join.joinee.create_relational_guy(),
                             )
                         )
 
-            if not source_relation :
-                source_relation = RelationalAlgebra.OneEmptyRow()
+            if not relation :
+                relation = RelationalAlgebra.OneEmptyRow() #idk if this can even possibly happen
 
             if self.where:
-                filtered = RelationalAlgebra.Select(
-                    operand=source_relation,
+                relation = RelationalAlgebra.Select(
+                    operand=relation,
                     predicate=self.where
                 )
+
+            if self.aggregated :
+                # create a temporary column the the predicate in HAVING
+                # create temporary columns for everything in ORDER BY
+
+                tmp_having:tuple[SQL.Select.Item | SQL.Attribute, Table.ColDef] | None = None
+                if self.having :
+                    tmpname = f' _temp_HAVING{id(self.having)}'
+                    tmp_having = (
+                        SQL.Select.Item(self.having, tmpname), #type: ignore 
+                        Table.ColDef(tmpname, bool)
+                    ) 
+                    self.having = SQL.Attribute(tmpname) #type: ignore
+
+
+                tmp_orderby:list[SQL.Select.Item] = []
+                if self.order_by :
+                    for item in self.order_by :
+                        tmpname = f' _temp_ORDERBY{id(item)}'
+
+                        item.expr
+
+                relation = RelationalAlgebra.Aggregate(
+                    operand=relation,
+                    by=list(zip(self.group_attributes or [], self.typecheck_result.groupby_attribute_typechecks)),
+                    having=tmp_having,
+                    orderby=tmp_orderby,
+                )
+
+                if self.order_by is not None:
+                    relation = RelationalAlgebra.OrderBy(
+                        order_items=self.order_by,
+                        operand=relation
+                    )
+
+                if self.limit is not None:
+                    relation = RelationalAlgebra.Limit(
+                        n=self.limit,
+                        operand=relation
+                    )
+
+                relation = RelationalAlgebra.ComputeProjectRename(
+                    output=self.typecheck_result.real_items,
+                    schema_cache=self.typecheck_result.out_cols,
+                    operand=relation
+                )
+
+            else :
+
+                if self.order_by is not None:
+                    relation = RelationalAlgebra.OrderBy(
+                        order_items=self.order_by,
+                        operand=relation
+                    )
+
+                if self.limit is not None:
+                    relation = RelationalAlgebra.Limit(
+                        n=self.limit,
+                        operand=relation
+                    )
+
+                relation = RelationalAlgebra.ComputeProjectRename(
+                    output=self.typecheck_result.real_items,
+                    schema_cache=self.typecheck_result.out_cols,
+                    operand=relation
+                )
+            
+            return relation
+
+                
             
                 
     
@@ -1989,33 +2107,44 @@ class SQL:
         def is_aggregation_valid(self:SQL.Attribute):
             return SQLContext.in_aggregate_function.get() ^ SQLContext.in_aggregate_query.get() ^ self.is_in_groupby()
             
-        def resolve_all(self:SQL.Attribute, check_hidden=False) -> Generator[tuple[Table, Table.ColDef]]:
-            for table in SQLContext.tables.get() :
+        def resolve_all(self:SQL.Attribute, tables:list[Table], check_hidden=False) -> Generator[tuple[Table, Table.ColDef]]:
+            for table in tables :
                 if self.table and table.name != self.table : continue
                 for col in table.schema :
                     if col.hidden and not check_hidden : continue
                     if col.name == self.col :
                         yield (table, col)
 
-        def resolve(self:SQL.Attribute) -> tuple[Table, Table.ColDef]:
-            resolutions = list(self.resolve_all())
+        def resolve(self:SQL.Attribute, tables:list[Table]) -> tuple[Table, Table.ColDef]:
+            resolutions = list(self.resolve_all(tables))
 
             if len(resolutions) == 0 :
-                resolutions = list(self.resolve_all(check_hidden=True))
+                resolutions = list(self.resolve_all(tables, check_hidden=True))
 
             if len(resolutions) == 1 : return resolutions[0]
             if len(resolutions) == 0 : 
                 available_attributes: list[str] = [
                     f"{table.name}.{col.name}"
-                    for table in SQLContext.tables.get()
+                    for table in tables
                     for col in table.schema
                 ]
                 raise TypeError(f"{self.col} could not be found in this context (available: {available_attributes})")
             raise TypeError(f"{self.col} is ambiguous in this context ({', '.join(f"{table.name}.{col.name}" for table,col in resolutions)})")
-            
-        def typecheck(self):
+        
+        @property
+        def anonymous_name(self):
+            return f'{self.table}.{self.col}'
 
-            table, col = self.resolve()
+        def resolve_anonymous(self, cols:list[Table.ColDef]) -> tuple[int, Table.ColDef]:
+            assert '.' not in self.col
+
+            if self.table:
+                return next((i, c) for (i, c) in enumerate(cols) if c.name == self.anonymous_name)
+            else :
+                return next((i, c) for (i, c) in enumerate(cols) if c.name.split('.')[-1] == self.col) 
+
+        def typecheck(self):
+            table, col = self.resolve(SQLContext.tables.get())
             self.table = table.name
 
             if self.is_aggregation_valid() :
@@ -2034,7 +2163,7 @@ class SQL:
     @dataclass
     class TableName(SQLNode):
         original_name: str
-        table: Table
+        table: Table | None = None
         rename: str | None = None
         def typecheck(self) -> Table:
 
@@ -2087,6 +2216,12 @@ class SQL:
 
             return self.check_schemas_compatible(left, right)
             
+def schema_find(schema: list[Table.ColDef], name:str) -> Table.ColDef | None :
+    return next(c for c in schema if c.name == name)
+def schema_find_assert(schema: list[Table.ColDef], name:str):
+    res = schema_find(schema, name)
+    assert res
+    return res
 
 class RelationalAlgebra:
 
@@ -2096,6 +2231,9 @@ class RelationalAlgebra:
 
         def schema(self) -> list[Table.ColDef]:
             raise NotImplementedError()
+
+    class ReturnsNamedSchema(RelationalGuy):
+        pass
 
     @dataclass
     class ReturnLast(RelationalGuy):
@@ -2108,6 +2246,8 @@ class RelationalAlgebra:
     class ScanTable(RelationalGuy):
         table: Table
         original_name: str
+        def schema(self):
+            return self.table.anonymous_coldefs()
 
     @dataclass
     class OneEmptyRow(RelationalGuy):
@@ -2121,11 +2261,11 @@ class RelationalAlgebra:
 
     @dataclass
     class ComputeProjectRename(RelationalGuy):
-        output: list[SQL.Select.Item]
-        cols: list[Table.ColDef]
+        output: list[SQL.Select.Item | SQL.Attribute]
+        schema_cache: list[Table.ColDef]
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
-            return self.cols
+            return self.schema_cache
 
     @dataclass
     class RenameRelation(RelationalGuy):
@@ -2133,9 +2273,39 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
 
     @dataclass
+    class OrderBy(RelationalGuy):
+        order_items: list[SQL.Select.OrderByItem]
+        operand: RelationalAlgebra.RelationalGuy
+        def schema(self):
+            return self.operand.schema()
+
+    @dataclass
+    class Limit(RelationalGuy):
+        n: int
+        operand: RelationalAlgebra.RelationalGuy
+        def schema(self):
+            return self.operand.schema()
+
+    @dataclass
     class Aggregate(RelationalGuy):
-        cols: list[str]
-        aggregate_functions: list[SQL.Select.Item]
+        by: list[SQL.Attribute]
+        # the aggregate class does the calculation for having and orderby, will store the results with temporary columns
+        # then the corresponding select and orderby guys will use temporary column names
+        having: tuple[Expr.BooleanExpression, Table.ColDef] | none
+        orderby: list[tuple[Expr.ScalarExpression, Table.ColDef]]
+        operand: RelationalAlgebra.RelationalGuy
+
+        # schema cols are: self.by, self.having, self.orderby
+        def schema(self):
+            child_schema = self.operand.schema()
+
+            out_schema = []
+            out_schema += [schema_find_assert(child_schema, attribute.col) for attribute in self.by]
+            if self.having:
+                out_schema += self.having[1]
+            out_schema += [x[1] for x in self.orderby]
+            
+            return out_schema
 
     @dataclass
     class Cross(RelationalGuy):
@@ -2186,34 +2356,34 @@ class Relation:
 
     _column_lookup: dict[str, int]
 
-    def __init__(self, cols:list[str], data:list[list[str|int|float]]) -> None:
-        self.cols = cols
-        self.data = data
+#     def __init__(self, cols:list[str], data:list[list[str|int|float]]) -> None:
+#         self.cols = cols
+#         self.data = data
 
-        self._column_lookup = dict(
-            (col, i) for i, col in enumerate(cols)
-        )
+#         self._column_lookup = dict(
+#             (col, i) for i, col in enumerate(cols)
+#         )
 
-    def index(self, i:int) -> BoundTuple:
-        return BoundTuple(self.data[i], self)
+#     def index(self, i:int) -> BoundTuple:
+#         return BoundTuple(self.data[i], self)
 
-    def bound_tuples(self) -> Generator[BoundTuple]:
-        for tup in self.data :
-            yield BoundTuple(tup, self) # TODO performance: malloc will slow things down here
+#     def bound_tuples(self) -> Generator[BoundTuple]:
+#         for tup in self.data :
+#             yield BoundTuple(tup, self) # TODO performance: malloc will slow things down here
 
-    def prettyprint(self):
+#     def prettyprint(self):
 
-        column_widths = [len(col) + 4 for col in self.cols]
+#         column_widths = [len(col) + 4 for col in self.cols]
 
-        def print_aligned(objs:list):
-            for o, w in zip(objs, column_widths):
-                print(str(o).ljust(w), end='')
-            print()
+#         def print_aligned(objs:list):
+#             for o, w in zip(objs, column_widths):
+#                 print(str(o).ljust(w), end='')
+#             print()
 
-        print_aligned(self.cols)
+#         print_aligned(self.cols)
         
-        for t in self.data :
-            print_aligned(t)
+#         for t in self.data :
+#             print_aligned(t)
 
 # @dataclass
 # class BoundTuple:
@@ -2431,227 +2601,227 @@ def check_shared_columns(r1:Relation, r2:Relation, verb:str):
     if colset1 != colset2 :
         raise TypeError(f'Cannot perform {verb}: schemas do not match. left: {colset1}, right: {colset2}')
 
-def union(self, r1:Relation, r2:Relation) -> Relation:
+# def union(self, r1:Relation, r2:Relation) -> Relation:
 
-    r1 = strip_table_prefixes(r1)
-    r2 = strip_table_prefixes(r2)
+#     r1 = strip_table_prefixes(r1)
+#     r2 = strip_table_prefixes(r2)
 
-    check_shared_columns(r1, r2, 'union')
+#     check_shared_columns(r1, r2, 'union')
 
-    return Relation(
-        cols=r1.cols,
-        data=r1.data + [
-            [t[r2._column_lookup[r1col]] for r1col in r1.cols]
-            for t in r2.data
-        ]
-    )
+#     return Relation(
+#         cols=r1.cols,
+#         data=r1.data + [
+#             [t[r2._column_lookup[r1col]] for r1col in r1.cols]
+#             for t in r2.data
+#         ]
+#     )
     
-def intersection(self, r1:Relation, r2:Relation) -> Relation:
+# def intersection(self, r1:Relation, r2:Relation) -> Relation:
 
-    r1 = strip_table_prefixes(r1)
-    r2 = strip_table_prefixes(r2)
+#     r1 = strip_table_prefixes(r1)
+#     r2 = strip_table_prefixes(r2)
 
-    check_shared_columns(r1, r2, 'intersection')
+#     check_shared_columns(r1, r2, 'intersection')
 
-    return Relation(
-        cols=r1.cols,
-        data=[
-            t
-            for t in (
-                [t[r2._column_lookup[r1col]] for r1col in r1.cols]
-                for t in r2.data
-            )
-            if t in r1.data
-        ]
-    )
+#     return Relation(
+#         cols=r1.cols,
+#         data=[
+#             t
+#             for t in (
+#                 [t[r2._column_lookup[r1col]] for r1col in r1.cols]
+#                 for t in r2.data
+#             )
+#             if t in r1.data
+#         ]
+#     )
 
-def subtract(self, r1:Relation, r2:Relation) -> Relation:
+# def subtract(self, r1:Relation, r2:Relation) -> Relation:
 
-    r1 = strip_table_prefixes(r1)
-    r2 = strip_table_prefixes(r2)
+#     r1 = strip_table_prefixes(r1)
+#     r2 = strip_table_prefixes(r2)
 
-    check_shared_columns(r1, r2, 'subtraction')
+#     check_shared_columns(r1, r2, 'subtraction')
     
-    return Relation(
-        cols=r1.cols,
-        data=[
-            t
-            for t in (
-                [t[r1._column_lookup[r2col]] for r2col in r2.cols]
-                for t in r1.data
-            )
-            if t not in r2.data
-        ]
-    )
+#     return Relation(
+#         cols=r1.cols,
+#         data=[
+#             t
+#             for t in (
+#                 [t[r1._column_lookup[r2col]] for r2col in r2.cols]
+#                 for t in r1.data
+#             )
+#             if t not in r2.data
+#         ]
+#     )
 
-def divide(self, r1:Relation, r2:Relation) -> Relation:
+# def divide(self, r1:Relation, r2:Relation) -> Relation:
 
-    r1 = strip_table_prefixes(r1)
-    r2 = strip_table_prefixes(r2)
+#     r1 = strip_table_prefixes(r1)
+#     r2 = strip_table_prefixes(r2)
 
-    if not set(r2.cols).issubset(set(r1.cols)) :
-        raise TypeError('Relation division failed: right side schema must be a subset of left side schema')
+#     if not set(r2.cols).issubset(set(r1.cols)) :
+#         raise TypeError('Relation division failed: right side schema must be a subset of left side schema')
 
-    cols_not_in_r2 = list(set(r1.cols).difference(set(r2.cols)))
+#     cols_not_in_r2 = list(set(r1.cols).difference(set(r2.cols)))
 
-    equivalence_classes:dict[tuple, set] = dict()
+#     equivalence_classes:dict[tuple, set] = dict()
 
-    for t in r1.data :
-        equivalence_key = tuple(t[r1._column_lookup[c]] for c in cols_not_in_r2)
-        residual = tuple(t[r1._column_lookup[c]] for c in r2.cols)
+#     for t in r1.data :
+#         equivalence_key = tuple(t[r1._column_lookup[c]] for c in cols_not_in_r2)
+#         residual = tuple(t[r1._column_lookup[c]] for c in r2.cols)
 
-        if equivalence_key not in equivalence_classes :
-            equivalence_classes[equivalence_key]= set()
+#         if equivalence_key not in equivalence_classes :
+#             equivalence_classes[equivalence_key]= set()
         
-        equivalence_classes[equivalence_key].add(residual)
+#         equivalence_classes[equivalence_key].add(residual)
 
-    valid_equivalence_classes = [
-        list(eq)
-        for eq, residuals in equivalence_classes.items()
-        if residuals == set(r2.data)
-    ]
+#     valid_equivalence_classes = [
+#         list(eq)
+#         for eq, residuals in equivalence_classes.items()
+#         if residuals == set(r2.data)
+#     ]
 
-    return Relation(
-        cols = cols_not_in_r2,
-        data=valid_equivalence_classes
-    )
+#     return Relation(
+#         cols = cols_not_in_r2,
+#         data=valid_equivalence_classes
+#     )
 
-def disambiguate_columns_for_join(r1:Relation, r2:Relation) -> tuple[Relation, Relation] :
+# def disambiguate_columns_for_join(r1:Relation, r2:Relation) -> tuple[Relation, Relation] :
 
-    shared_columns = set(r1.cols).intersection(set(r2.cols))
+#     shared_columns = set(r1.cols).intersection(set(r2.cols))
 
-    new_r1_cols = [*r1.cols]
-    new_r2_cols = [*r2.cols]
+#     new_r1_cols = [*r1.cols]
+#     new_r2_cols = [*r2.cols]
 
-    for s in shared_columns :
-        i = r1._column_lookup[s]
-        new_r1_cols[i] = f"left.{new_r1_cols[i].split('.')[-1]}"
-        i = r2._column_lookup[s]
-        new_r2_cols[i] = f"right.{new_r2_cols[i].split('.')[-1]}"
+#     for s in shared_columns :
+#         i = r1._column_lookup[s]
+#         new_r1_cols[i] = f"left.{new_r1_cols[i].split('.')[-1]}"
+#         i = r2._column_lookup[s]
+#         new_r2_cols[i] = f"right.{new_r2_cols[i].split('.')[-1]}"
 
-    return (
-        Relation(
-            cols=new_r1_cols,
-            data=r1.data
-        ),
-        Relation(
-            cols=new_r2_cols,
-            data=r2.data
-        )
-    )
+#     return (
+#         Relation(
+#             cols=new_r1_cols,
+#             data=r1.data
+#         ),
+#         Relation(
+#             cols=new_r2_cols,
+#             data=r2.data
+#         )
+#     )
 
-def join(self:GenericJoin, r1:Relation, r2:Relation) -> Relation:
+# def join(self:GenericJoin, r1:Relation, r2:Relation) -> Relation:
 
-    _, joiner, jointype = self.jointype
+#     _, joiner, jointype = self.jointype
 
-    if joiner != 'natural' :
-        r1, r2 = disambiguate_columns_for_join(r1, r2)
-    elif joiner == 'natural' :
-        r1 = strip_table_prefixes(r1)
-        r2 = strip_table_prefixes(r2)
+#     if joiner != 'natural' :
+#         r1, r2 = disambiguate_columns_for_join(r1, r2)
+#     elif joiner == 'natural' :
+#         r1 = strip_table_prefixes(r1)
+#         r2 = strip_table_prefixes(r2)
 
-    _join_condition: Callable[[BoundTuple, BoundTuple], bool] = lambda a, b : NotImplemented
+#     _join_condition: Callable[[BoundTuple, BoundTuple], bool] = lambda a, b : NotImplemented
 
-    shared_columns = set(r1.cols).intersection(set(r2.cols))
-    if joiner == 'natural' :
-        _join_condition = lambda t1, t2 : all(
-            t1.data[t1.table._column_lookup[col]]
-            == t2.data[t2.table._column_lookup[col]]
-            for col in shared_columns       
-        )
-    else :
-        _join_condition = lambda t1, t2 : joiner.eval([t1,t2], {})
+#     shared_columns = set(r1.cols).intersection(set(r2.cols))
+#     if joiner == 'natural' :
+#         _join_condition = lambda t1, t2 : all(
+#             t1.data[t1.table._column_lookup[col]]
+#             == t2.data[t2.table._column_lookup[col]]
+#             for col in shared_columns       
+#         )
+#     else :
+#         _join_condition = lambda t1, t2 : joiner.eval([t1,t2], {})
 
-    def wrapper(*a):
-        self.counter += 1
-        return _join_condition(*a)
-    join_condition = wrapper
+#     def wrapper(*a):
+#         self.counter += 1
+#         return _join_condition(*a)
+#     join_condition = wrapper
     
-    def get_fully_joined_relation():
-        if jointype == 'inner' :
-            return Relation(
-                cols = r1.cols + r2.cols,
-                data = [
-                    t1.data + t2.data
-                    for t1 in r1.bound_tuples()
-                    for t2 in r2.bound_tuples()
-                    if join_condition(t1, t2)
-                ]
-            )
-        if jointype == 'left' :
-            data = []
-            for t1 in r1.bound_tuples() :
-                any_matches = False
-                for t2 in r2.bound_tuples() :
-                    if not join_condition(t1, t2) : continue
-                    any_matches = True
-                    data.append(t1.data + t2.data)
-                if not any_matches :
-                    data.append(t1.data + ([None] * len(r2.cols)))
-            return Relation(
-                cols = r1.cols + r2.cols,
-                data = data
-            )
-        if jointype == 'outer' :
-            #maybe there is a symmetric algorithm for computing outer joins? i don't know it
+#     def get_fully_joined_relation():
+#         if jointype == 'inner' :
+#             return Relation(
+#                 cols = r1.cols + r2.cols,
+#                 data = [
+#                     t1.data + t2.data
+#                     for t1 in r1.bound_tuples()
+#                     for t2 in r2.bound_tuples()
+#                     if join_condition(t1, t2)
+#                 ]
+#             )
+#         if jointype == 'left' :
+#             data = []
+#             for t1 in r1.bound_tuples() :
+#                 any_matches = False
+#                 for t2 in r2.bound_tuples() :
+#                     if not join_condition(t1, t2) : continue
+#                     any_matches = True
+#                     data.append(t1.data + t2.data)
+#                 if not any_matches :
+#                     data.append(t1.data + ([None] * len(r2.cols)))
+#             return Relation(
+#                 cols = r1.cols + r2.cols,
+#                 data = data
+#             )
+#         if jointype == 'outer' :
+#             #maybe there is a symmetric algorithm for computing outer joins? i don't know it
 
-            data = []
-            r2_matches = [False] * len(r2.data)
+#             data = []
+#             r2_matches = [False] * len(r2.data)
 
-            for t1 in r1.bound_tuples() :
-                any_matches = False
-                for i, t2 in enumerate(r2.bound_tuples()) :
-                    if not join_condition(t1, t2) : continue
-                    any_matches = True
-                    r2_matches[i] = True
-                    data.append(t1.data + t2.data)
-                if not any_matches :
-                    data.append(t1.data + ([None] * len(r2.cols)))
+#             for t1 in r1.bound_tuples() :
+#                 any_matches = False
+#                 for i, t2 in enumerate(r2.bound_tuples()) :
+#                     if not join_condition(t1, t2) : continue
+#                     any_matches = True
+#                     r2_matches[i] = True
+#                     data.append(t1.data + t2.data)
+#                 if not any_matches :
+#                     data.append(t1.data + ([None] * len(r2.cols)))
 
-            for i, r2_match in enumerate(r2_matches) :
-                if not r2_match :
-                    data.append(([None] * len(r2.cols)) + r2.data[i])
+#             for i, r2_match in enumerate(r2_matches) :
+#                 if not r2_match :
+#                     data.append(([None] * len(r2.cols)) + r2.data[i])
             
-            return Relation(
-                cols = r1.cols + r2.cols,
-                data = data
-            )
-        raise SyntaxError(f'invalid join type: "{jointype}"')
+#             return Relation(
+#                 cols = r1.cols + r2.cols,
+#                 data = data
+#             )
+#         raise SyntaxError(f'invalid join type: "{jointype}"')
 
-    r = get_fully_joined_relation()
+#     r = get_fully_joined_relation()
 
-    def remove_duplicate_columns(relation:Relation) -> Relation :
-        nonduplicate_indices = []
-        seen_set = set()
-        for i, col in enumerate(relation.cols) :
-            if col in seen_set : continue
-            seen_set.add(col)
-            nonduplicate_indices.append(i)
-        return Relation(
-            cols=[relation.cols[i] for i in nonduplicate_indices],
-            data = [
-                [t[i] for i in nonduplicate_indices]
-                for t in relation.data
-            ]
-        )
+#     def remove_duplicate_columns(relation:Relation) -> Relation :
+#         nonduplicate_indices = []
+#         seen_set = set()
+#         for i, col in enumerate(relation.cols) :
+#             if col in seen_set : continue
+#             seen_set.add(col)
+#             nonduplicate_indices.append(i)
+#         return Relation(
+#             cols=[relation.cols[i] for i in nonduplicate_indices],
+#             data = [
+#                 [t[i] for i in nonduplicate_indices]
+#                 for t in relation.data
+#             ]
+#         )
 
-    if joiner == 'natural' :
-        return remove_duplicate_columns(r)
-    return r
+#     if joiner == 'natural' :
+#         return remove_duplicate_columns(r)
+#     return r
 
-def cartesian_product(self, r1:Relation, r2:Relation) -> Relation:
+# def cartesian_product(self, r1:Relation, r2:Relation) -> Relation:
 
-    if not set(r1.cols).isdisjoint(set(r2.cols)) :
-        raise TypeError(f'Cartesian product must be performed on disjoint schemas. Shared columns: {set(r1.cols).intersection(set(r2.cols))}')
+#     if not set(r1.cols).isdisjoint(set(r2.cols)) :
+#         raise TypeError(f'Cartesian product must be performed on disjoint schemas. Shared columns: {set(r1.cols).intersection(set(r2.cols))}')
 
-    return Relation(
-        cols = r1.cols + r2.cols,
-        data = [
-            t1 + t2
-            for t2 in r2.data
-            for t1 in r1.data
-        ]
-    )
+#     return Relation(
+#         cols = r1.cols + r2.cols,
+#         data = [
+#             t1 + t2
+#             for t2 in r2.data
+#             for t1 in r1.data
+#         ]
+#     )
 
     
 
@@ -2818,7 +2988,7 @@ class Recognizer:
 
     document: list[Token]
     real_string_input: str
-    grammar: grammartype = field(default_factory=lambda : relational_algebra_grammar)
+    grammar: grammartype = field(default_factory=lambda : sql_grammar)
     state_sets: list[list[ParsingItem]] = field(default_factory=lambda : [])
 
     def item_already_exists(self, i, new_item:ParsingItem):
@@ -3370,8 +3540,13 @@ class SqlTreeReducer:
                 return {"group_attributes": cls.reduce(attribute_list)}
             case 'having', _, Parser.Node() as condition :
                 return {"having": cls.reduce(condition)}
-            case 'orderby', _, _, Parser.Node() as scalar_expressions :
-                return {"order_by": cls.reduce(scalar_expressions)}
+            case 'orderby', _, _, Parser.Node() as orderby_items :
+                return {"order_by": cls.reduce(orderby_items)}
+            case 'orderby_item', Parser.Node() as expr :
+                return SQL.Select.OrderByItem(cls.reduce(expr))
+            case 'orderby_item', Parser.Node() as expr, ('identifier', asc_or_desc, _) :
+                assert asc_or_desc == 'ASC' or asc_or_desc == 'DESC', asc_or_desc
+                return SQL.Select.OrderByItem(cls.reduce(expr), asc_or_desc)
             case 'limit', _, Parser.Node() as limit:
                 return {"limit": cls.reduce(limit)}
 

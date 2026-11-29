@@ -47,6 +47,15 @@ def expect_failure(*errors: type[BaseException]):
 
 ##
 
+def parsetree(document):
+    tokens = list(tokenizer(document))
+    
+    r = Recognizer(document=tokens, real_string_input=document, grammar=sql_grammar)
+    r.earley_recognize()
+
+    p = Parser(items=r.state_sets, document=tokens)
+    return p.create_tree()
+
 def ast(document):
     tokens = list(tokenizer(document))
 
@@ -782,14 +791,14 @@ def test_relational_basic():
 
 
 # test runner
+if __name__ == "__main__":
+    all_tests = [(key, value) for key, value in locals().items() if key.startswith('test')]
 
-all_tests = [(key, value) for key, value in locals().items() if key.startswith('test')]
-
-for name, t in all_tests :
-    try:
-        t()
-        print(f'test passed: {name}')
-    except BaseException as e:
-        print(f'(!) test failed: {name}')
-        print(type(e), e)
-        raise e
+    for name, t in all_tests :
+        try:
+            t()
+            print(f'test passed: {name}')
+        except BaseException as e:
+            print(f'(!) test failed: {name}')
+            print(type(e), e)
+            raise e
