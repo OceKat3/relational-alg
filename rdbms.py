@@ -559,6 +559,7 @@ class InMemoryFilesystem(Filesystem):
             self.blocks = []
 
         def read_block(self, i:int):
+            Logging.emit_page_read()
             assert self.open_count == 1
 
             if 0 <= i < len(self.blocks) :
@@ -566,6 +567,7 @@ class InMemoryFilesystem(Filesystem):
             return bytearray(b'')
 
         def write_block(self, i:int, data:bytes|bytearray):
+            Logging.emit_page_write()
             assert self.open_count == 1
 
             if len(data) != BLOCK_SIZE :
@@ -616,12 +618,14 @@ class OnDiskFileystem(Filesystem):
         io:io.BufferedRandom
 
         def read_block(self, i:int):
+            Logging.emit_page_read()
             self.io.seek(i * BLOCK_SIZE)
             return bytearray(self.io.read(BLOCK_SIZE))
 
         def write_block(self, i:int, data:bytes|bytearray):
             if len(data) != BLOCK_SIZE :
                 raise ValueError(f"block is not {BLOCK_SIZE} bytes: {len(data)=}")
+            Logging.emit_page_write()
             i = min(i, self.size_blocks())
             self.io.seek(i * BLOCK_SIZE)
             self.io.write(data)
@@ -1280,10 +1284,10 @@ class Database:
     def get_table_by_name(self, name:str) -> Table | None:
         raise NotImplementedError()
 
-    def read_rows_from_table(self, name:str) -> Generator[tuple]:
+    def read_rows_from_table(self, name:str, schema: list[Table.ColDef]) -> Generator[tuple]:
         raise NotImplementedError()
 
-    def write_rows_to_table(self, name:str, rows:Iterable[tuple]):
+    def write_rows_to_table(self, name:str, rows:Iterable[tuple], schema: list[Table.ColDef]):
         raise NotImplementedError()
 
     def create_table(self, table:Table):
@@ -1295,28 +1299,46 @@ class FilesystemDatabase(Database):
 
     def __init__(self, fs:Filesystem) -> None:
         self.landlord = Landlord(fs)
-    
 
+        with self.landlord.lease_file('catalog') as catalog :
+            catalog = HeapDatastore(catalog)
+            catalog.initialize()
 
     def add_records(self, filename:str, records:Iterable[bytes]):
         with self.landlord.lease_file(filename) as file :
             heap = HeapDatastore(file)
             heap.add_records(records)
 
-    def write_rows_to_table(self, table:Table):
-        pass
+    def read_records(self, filename:str) -> Generator[bytes]:
+        with self.landlord.lease_file(filename) as file :
+            heap = HeapDatastore(file)
+            yield from heap.iter_records()
+
+    def write_rows_to_table(self, name:str, rows:Iterable[tuple], schema: list[Table.ColDef]):
+        serializer = self.get_tuple_serializer(schema)
+        self.add_records(
+            name,
+            map(serializer, rows)
+        )
+
+    def read_rows_from_table(self, name: str, schema: list[Table.ColDef]) -> Generator[tuple, None, None]:
+        deserializer = self.get_tuple_deserializer(schema)
+        yield from map(deserializer, self.read_records(name))
 
     def create_table(self, table: Table):
     
-        if table.name in self.fs.files :
-            raise TypeError
+        existing_table = self.get_table_by_name(table.name)
+        if existing_table is not None : 
+            raise TypeError(f'Table already exists: {table.name}')
 
         schema_record = self.serialize_table(table)
 
-        self.add_record('catalog', schema_record)
-        
-        self.fs.create_file(table.name)
-        SlottedPage(self.fs.get_file(table.name)[0]).initialize(0)
+        with self.landlord.lease_file('catalog') as catalog:
+            catalog = HeapDatastore(catalog)
+            catalog.add_record(schema_record)
+
+        with self.landlord.lease_file(table.name) as f:
+            HeapDatastore(f).initialize()
 
     MAX_TABLE_NAME = 64
     @staticmethod
@@ -1349,7 +1371,7 @@ class FilesystemDatabase(Database):
         s = str(bytes, encoding="utf-8")
 
         tokens = list(tokenizer(s))
-        r = Recognizer(document=tokens, real_string_input=document, grammar=sql_grammar)
+        r = Recognizer(document=tokens, real_string_input=s, grammar=sql_grammar)
         r.earley_recognize()
     
         p = Parser(items=r.state_sets, document=tokens)
@@ -1358,7 +1380,6 @@ class FilesystemDatabase(Database):
         ast = SqlTreeReducer.ast(parsetree)
 
         assert isinstance(ast, SQL.CreateTable)
-            
         return ast.table
 
     @staticmethod
@@ -1404,16 +1425,17 @@ class FilesystemDatabase(Database):
         return serializer
 
     def get_table_by_name(self, name:str) -> Table | None:
-        if name not in self.fs.files :
-            raise TypeError
+        with self.landlord.lease_file('catalog') as catalog :
+            catalog = HeapDatastore(catalog)
+            for tabledef in catalog.iter_records() :
+                try :
+                    table = self.deserialize_table(tabledef)
+                    if table.name == name : return table
+                except BaseException as e :
+                    print(f'possibly corrupted table: {tabledef}, {e}')
+        
+        return None
 
-        return next((x for x in map(self.deserialize_table, self.iter_records('catalog')) if x.name == name), None)
-
-    def write_rows_to_table(self, name: str, rows: Iterable[tuple]):
-        pass
-
-    def read_rows_from_table(self, name: str) -> Generator[tuple, None, None]:
-        pass
 
 @dataclass
 class MockDatabaseSchemaOnly(Database):
@@ -1456,21 +1478,55 @@ class SQLContext:
 class ExpressionContext:
 
     current_tuple: ContextVar[tuple | None] = ContextVar('expression_current_tuple', default=None)
+    current_schema: ContextVar[list[Table.ColDef] | None] = ContextVar('expression_current_schema', default=None)
 
     @staticmethod
-    def get_tuple() -> tuple :
+    def get_tuple() :
         tup = ExpressionContext.current_tuple.get()
         assert tup
         return tup
+    
+    @staticmethod
+    def get_schema() :
+        schema = ExpressionContext.current_schema.get()
+        assert schema
+        return schema
 
 class ExecutionContext:
     cur_database: ContextVar[Database | None] = ContextVar('current_database', default=None)
+
+    memory_budget: ContextVar[int]
 
     @staticmethod
     def database() -> Database:
         db = ExecutionContext.cur_database.get()
         if db: return db
         raise ValueError("no database in context")
+
+class Logging:
+
+    @dataclass
+    class FilesystemUsageTrace:
+        page_reads: int = 0
+        page_writes: int = 0
+
+    filesystem_owner: ContextVar[FilesystemUsageTrace | None] = ContextVar('logging_page_read_hook', default=None)
+
+    @staticmethod
+    def emit_page_read():
+        owner = Logging.filesystem_owner.get()
+        if owner : owner.page_reads += 1
+
+    @staticmethod
+    def emit_page_write():
+        owner = Logging.filesystem_owner.get()
+        if owner : owner.page_writes += 1
+
+    @staticmethod
+    @contextmanager
+    def attribute_io(owner: FilesystemUsageTrace):
+        with Logging.filesystem_owner.set(owner) :
+            yield
     
 class Expr:
 
@@ -2400,12 +2456,82 @@ class RelationalAlgebra:
 class Executor:
 
     class TupleIterator:
+        tuples_out: int = 0
+        comparisons: int = 0
+        fs_log: Logging.FilesystemUsageTrace
+        def __init__(self) -> None:
+            self.fs_log = Logging.FilesystemUsageTrace()
 
         def tuples(self) -> Generator[tuple]:
             raise NotImplementedError()
 
-    class Scan:
-        pass
+    @dataclass
+    class Scan(TupleIterator):
+        tablename: str
+
+        def tuples(self) -> Generator[tuple]:
+            db = ExecutionContext.cur_database.get()
+            assert db
+            with Logging.attribute_io(self.fs_log):
+                for row in db.read_rows_from_table(self.tablename) :
+                    self.tuples_out += 1
+                    yield row
+
+    @dataclass
+    class Select(TupleIterator):
+        predicate: Expr.ScalarExpression
+        source: Executor.TupleIterator
+
+        def tuples(self):
+            for row in self.source.tuples() :
+                ExpressionContext.current_tuple.set(row)
+                if not self.predicate.eval() : continue
+                self.tuples_out += 1
+                yield row
+
+    @dataclass
+    class ProjectCompute(TupleIterator):
+        items: list[Expr.ScalarExpression]
+        source: Executor.TupleIterator
+
+        def tuples(self):
+            items = self.items
+            for row in self.source.tuples() :
+                ExpressionContext.current_tuple.set(row)
+                self.tuples_out += 1
+                yield tuple(
+                    item.eval() for item in items
+                )
+
+    @dataclass
+    class Sort(TupleIterator):
+        source: Executor.TupleIterator
+        by: list[SQL.Select.OrderByItem]
+
+        memory_budget_tuples:int
+        
+
+        #python has awesome builtin tuple comparison so the key is just another tuple
+        def get_key_fn(self):
+            exprs = tuple(item.expr for item in self.by)
+            def key(tup:tuple):
+                ExpressionContext.current_tuple.set(tup)
+                return tuple(
+                    expr.eval() for expr in exprs
+                )
+            return key
+
+        
+                    
+
+    class HashJoin(TupleIterator):
+        left: Executor.TupleIterator
+        right: Executor.TupleIterator
+        
+        # equality_pairs: 
+                
+
+    
 
     @dataclass
     class InsertInto:

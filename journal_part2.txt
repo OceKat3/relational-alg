@@ -926,3 +926,7 @@ One problem is that the schema has a ton of caching, so i couldn't tell that Sel
 
 right now i'm really happy that SQL to relational algebra works, so i just want to get everything hooked up end to end with some kind of PhysicalPlan class, and run actual queries on actual data, write some end to end tests, and leave the optimizer for some extra time i have at the end of the day
 
+
+alright I think i've made some good progress on the Executor and on the FilesystemDatabase implementation.... i had completely forgotten how broken the FilesystemDatabase was lmao
+
+i'm gonna take a bit of a break, and then i need to write some tests for FilesystemDatabase, implement some kind of contextmanager for temporary files (for sorting), and then mayyybe try to turn a simple sql expression into a physical plan
