@@ -854,11 +854,13 @@ def test_database_create_and_write_tuples():
 
 def unoptimized_plan(query: str):
 
+    print(query)
     sql = ast(query)
     assert sql
     sql.typecheck()
     action = sql.create_action()
     plan = action.to_executable()
+    pprint(action)
 
     return plan
 
@@ -1041,7 +1043,7 @@ def test_aggregation():
         with ExecutionContext.cur_database.set(db):
             with ExecutionContext.memory_budget_tuples.set(45):
 
-                unoptimized_plan('CREATE TABLE abc (a NUM)').eval()
+                unoptimized_plan('CREATE TABLE abc (a NUM, b NUM, c VARCHAR(64))').eval()
                 unoptimized_plan('INSERT INTO abc (a,b,c) VALUES (1 2 "z") (2 0 "z") (3 3 "c")').eval()
                 
                 result = unoptimized_plan('SELECT COUNT(a) as a1, COUNT(*) as a2 AGGREGATE FROM abc').eval()
@@ -1065,9 +1067,27 @@ def test_aggregation():
                 with expect_failure(TypeError):
                     unoptimized_plan('SELECT AVG(c) as c_avg AGGREGATE FROM abc').eval()
 
-                result = unoptimized_plan('SELECT AVG(z) as z_avg, c FROM abc GROUP BY c').eval()
+                result = unoptimized_plan('SELECT AVG(a) as a_avg, c FROM abc GROUP BY c').eval()
                 assert_equal(set(result), set([(3/2, "z"), (3, "c")]))
 
+
+def test_this_specific_aggregation_guy():
+    valid = [
+        # "SELECT b FROM A WHERE a>0 GROUP BY A.b",
+        "SELECT MAX(b) as m AGGREGATE FROM A WHERE a>0",
+        # "SELECT 1+MAX(a)-MIN(a) as range AGGREGATE FROM A",
+    ]
+
+    for document in valid:
+        print(document)
+        sql = ast(document)
+        assert sql
+        with ExecutionContext.cur_database.set(ABC_DATABASE_SCHEMA) :
+            sql.typecheck()
+
+# test_this_specific_aggregation_guy()
+test_aggregation()
+quit()
 
 # test runner
 if __name__ == "__main__":

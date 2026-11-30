@@ -1638,7 +1638,7 @@ class ExpressionContext:
     @staticmethod
     def get_tuple() :
         tup = ExpressionContext.current_tuple.get()
-        assert tup
+        assert tup is not None, tup
         return tup
     
     @staticmethod
@@ -1687,7 +1687,7 @@ class Expr:
 
     class ExpressionBase:
         def children(self) -> tuple[Expr.ExpressionBase, ...] :
-            raise NotImplementedError()
+            raise NotImplementedError(self.__class__.__name__)
         def bake_indices(self):
             for c in self.children():
                 c.bake_indices()
@@ -1808,7 +1808,6 @@ class Expr:
         def eval(self, *a, **kwa) -> bool:
             left = self.left.eval(*a, **kwa)
             right = self.right.eval(*a, **kwa)
-            self.counter += 1
             return self.operation(
                 left, right 
             )
@@ -1895,7 +1894,7 @@ class Expr:
     class AggregateFunction(ScalarExpression):
         operand: Expr.ScalarExpression
         
-        def children(self): return (self.operand,)
+        def children(self) -> tuple[Expr.ScalarExpression, ...]: return (self.operand,)
 
         def eval(self) -> int | float | str | None: # type: ignore none
             raise NotImplementedError()
@@ -1906,7 +1905,7 @@ class Expr:
         def typecheck(self) -> Any:
             if SQLContext.in_aggregate_function.get() :
                 raise TypeError(f"cannot use nested aggregation ({self.__class__.__name__.upper()})")
-            return self.operand.typecheck()
+            return None
         
     class Max(AggregateFunction):
         operand: Expr.ScalarExpression
@@ -1914,14 +1913,15 @@ class Expr:
             super().typecheck()
             with SQLContext.in_aggregate_function.set(True):
                 t = self.operand.typecheck()
-                assert t in [int, float] or stringy_t(t)
+                if not ( t in [int, float] or stringy_t(t) ) :
+                    raise TypeError('can only only use min/max on numeric types and strings')
                 return t
 
         max: int|float|str|None = None
         def eval(self):
             m = self.max
             self.max = None
-            return m
+            return m if m is not None else 'undefined'
         def aggregate_step(self):
             value = self.operand.eval()
             if self.max is None : 
@@ -1935,14 +1935,15 @@ class Expr:
             super().typecheck()
             with SQLContext.in_aggregate_function.set(True):
                 t = self.operand.typecheck()
-                assert t in [int, float] or stringy_t(t)
+                if not ( t in [int, float] or stringy_t(t) ) :
+                        raise TypeError('can only only use min/max on numeric types and strings')
                 return t
 
         min: int|float|str|None = None
         def eval(self):
             m = self.min
             self.min = None
-            return m
+            return m if m is not None else 'undefined'
         def aggregate_step(self):
             value = self.operand.eval()
             if self.min is None : 
@@ -1956,28 +1957,36 @@ class Expr:
             super().typecheck()
             with SQLContext.in_aggregate_function.set(True):
                 t = self.operand.typecheck()
-                assert t in [int, float]
+                if not t in [int, float] :
+                    raise TypeError('can only only use AVG on numeric types')
                 return float
 
         n: int = 0
-        total: int | float | None = 0
+        total: int | float = 0
         def eval(self):
             if self.total is None : 
                 self.n = 0
-                return None
+                return 'undefined'
 
             avg = self.total / self.n
-            self.total = None
+            self.total = 0
             self.n = 0
             return avg
         def aggregate_step(self) -> None:
             value = self.operand.eval()
             self.n += 1
+            print(self.operand)
+            print(ExpressionContext.get_tuple())
             self.total += value #type: ignore
 
     @dataclass
     class Count(AggregateFunction):
         operand: Expr.BooleanExpression | Expr.ScalarExpression | Literal['*'] #type: ignore
+
+        def children(self):
+            if self.operand == '*' : return tuple()
+            return super().children()
+        
         def typecheck(self):
             super().typecheck()
             with SQLContext.in_aggregate_function.set(True):
@@ -1988,9 +1997,9 @@ class Expr:
         n: int = 0
         
         def eval(self):
-            avg = self.n
+            n = self.n
             self.n = 0
-            return avg
+            return n
         def aggregate_step(self) -> None:
             if self.operand == '*':
                 self.n += 1
@@ -2452,6 +2461,8 @@ class SQL:
         col: str
         table: str | None = None
 
+        def children(self): return tuple()
+
         baked_index: int | None = None
 
         def is_in_groupby(self):
@@ -2471,9 +2482,15 @@ class SQL:
             self.baked_index = index
 
         def eval(self):
-            assert self.baked_index is not None
-            return ExpressionContext.get_tuple()[self.baked_index]
-
+            assert self.baked_index is not None, self.anonymous_name
+            try :
+                print('attribute eval')
+                print(ExpressionContext.get_tuple())
+                print(self.baked_index)
+                print(ExpressionContext.get_tuple()[self.baked_index])
+                return ExpressionContext.get_tuple()[self.baked_index]
+            except IndexError as e:
+                raise IndexError(ExpressionContext.get_tuple(), self.baked_index) from e
         def is_aggregation_valid(self:SQL.Attribute):
             return SQLContext.in_aggregate_function.get() ^ SQLContext.in_aggregate_query.get() ^ self.is_in_groupby()
             
@@ -2655,7 +2672,7 @@ class RelationalAlgebra:
             return self.operand.schema()
         def to_iterator(self) -> Executor.TupleIterator:
             schema = self.schema()
-            with ExpressionContext.current_schema.set(schema):
+            with ExpressionContext.current_schema.set(self.operand.schema()):
                 self.predicate.bake_indices()
             return Executor.Select(self.predicate, self.operand.to_iterator())
 
@@ -2666,13 +2683,13 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
             child_schema = self.operand.schema()
-
+            assert len(child_schema) == len(self.schema_cache)
             return self.schema_cache
         
         def to_iterator(self) -> Executor.TupleIterator:
             scalars = [x.value if isinstance(x, SQL.Select.Item) else x for x in self.output] 
 
-            with ExpressionContext.current_schema.set(self.schema()):
+            with ExpressionContext.current_schema.set(self.operand.schema()):
                 for s in scalars: s.bake_indices()
 
             return Executor.ProjectCompute(
@@ -2699,12 +2716,13 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
             return self.operand.schema()
+
         def to_iterator(self) -> Executor.TupleIterator:
-            schema = self.schema()
-            with ExpressionContext.current_schema.set(schema) :
+            in_schema = self.operand.schema()
+            with ExpressionContext.current_schema.set(in_schema) :
                 for item in self.order_items :
                     item.expr.bake_indices()
-            return Executor.Sort(self.operand.to_iterator(), schema, self.order_items)
+            return Executor.Sort(self.operand.to_iterator(), in_schema, self.order_items)
 
     @dataclass
     class Limit(RelationalGuy):
@@ -2714,7 +2732,7 @@ class RelationalAlgebra:
             return self.operand.schema()
 
         def to_iterator(self) -> Executor.TupleIterator:
-            return Executor.Limit(self.operand.to_iterator(), n)
+            return Executor.Limit(self.operand.to_iterator(), self.n)
 
     @dataclass
     class Aggregate(RelationalGuy):
@@ -2744,17 +2762,17 @@ class RelationalAlgebra:
 
         def to_iterator(self) -> Executor.TupleIterator:
             schema = self.schema()
-            with ExpressionContext.current_schema.set(schema):
+            with ExpressionContext.current_schema.set(self.operand.schema()):
                 for expression, _ in self.select_items + ([self.having] if self.having else []) + self.orderby :
                     expression.bake_indices()
-            
+                for expression in self.by :
+                    expression.bake_indices()
             return Executor.HashAggregate(
                 self.operand.to_iterator(),
                 self.by,
                 [x[0] for x in self.select_items + ([self.having] if self.having else []) + self.orderby],
                 self.schema()
             )
-            pass
 
     @dataclass
     class Cross(RelationalGuy):
@@ -2792,14 +2810,13 @@ def make_aggregate_evaluator(expression_list:Sequence[Expr.ExpressionBase]):
 
     evaluator = make_expression_evaluator(expression_list)
 
-    def flush(tuples: Iterable[tuple]) -> tuple | None :
-        tup = None
+    def flush(last_tuple: tuple | None) -> tuple :
         try :
-            ExpressionContext.current_tuple.set(tup)
-            return evaluator(tuple()) 
+            ExpressionContext.current_tuple.set(last_tuple)
+            return evaluator(last_tuple)
         except (TypeError, IndexError) as e:
             if last_tuple is None :
-                return None
+                return ('undefined',) * len(expression_list)
             else: raise e
     
     return aggregate_step, flush
@@ -3069,14 +3086,18 @@ class Executor:
                     pass
 
                 for key in set.union(set(in_memory.keys()), set(buckets.keys())) :
+                    row = None
                     if key in in_memory:
-                        for row in in_memory :
+                        for row in in_memory[key] :
+                            print(row)
                             aggregate_step(row)
                     if key in buckets :
                         for bucket in buckets[key] :
                             for row in bucket.retrieve_rows() :
+                                print(row)
                                 aggregate_step(row)
-                    yield flush()
+                    last_row:tuple | None = row
+                    yield flush(last_row)
 
 
     class SortAggregate(TupleIterator):
@@ -4229,9 +4250,9 @@ class SqlTreeReducer:
             case "aggregate", (_, "MAX", _), _, Parser.Node() as operand, _ :
                 return Expr.Max(cls.reduce(operand))
             case "aggregate", (_, "MIN", _), _, Parser.Node() as operand, _ :
-                return Expr.Min(cls.reduce(operand))   
-            case "aggregate", (_, "MIN", _), _, Parser.Node() as operand, _ :
-                return Expr.Avg(cls.reduce(operand))   
+                return Expr.Min(cls.reduce(operand))
+            case "aggregate", (_, "AVG", _), _, Parser.Node() as operand, _ :
+                return Expr.Avg(cls.reduce(operand))
 
             # sql
 

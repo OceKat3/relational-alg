@@ -15,7 +15,7 @@ intro
 - typed programming languages are overpowered, i wish python had a stronger type system and syntax sugar for pattern matching
 
 - software engineering techniques and design patterns, modularity, good places to use polymorphism, how to write 4000 lines of code
-    - storage engine implementation
+    - storage engine implementation UML diagram
 
 - test driven development, unit testing, regression testing, and e2e testing
 

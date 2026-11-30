@@ -1024,3 +1024,25 @@ The mort important work before I present is:
 wow, i actually got to use covariance and contravariance in practice.... maybe I should talk about this in the presentation today? 
 
 OO design and subtyping gets really insanely complicated... and it kinda feels like pointless bureaucratic work at times. 
+
+hooooly crap did I just find a bug in my SQL tree reducer? 
+
+  File "/workspaces/relational-alg/rdbms.py", line 2141, in typecheck
+    add_select_item(item.typecheck())
+                    ~~~~~~~~~~~~~~^^
+  File "/workspaces/relational-alg/rdbms.py", line 2079, in typecheck
+    return Table.ColDef(self.rename, self.value.typecheck())
+                                     ^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'NoneType' object has no attribute 'typecheck'
+
+some SQL.Select.Item has a None value.....
+
+SELECT AVG(a) as a_avg, AVG(b) as b_avg AGGREGATE FROM abc
+Select(items=[SQL.Select.Item(value=None, rename='a_avg'),
+              SQL.Select.Item(value=None, rename='b_avg')],
+       distinct=False,
+        ...
+
+Wow i think i'm just missing SqlTreeReducer logic for some aggregate functions... yeah, the rule for Expr.Avg was matching "MIN", that's one hell of a blunder
+
+
