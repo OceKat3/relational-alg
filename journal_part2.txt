@@ -1008,3 +1008,19 @@ WOah, it's a little late to be learning this, but it turns out earley parsing su
 alright, it's 2am and i gotta go home.... i'm pretty happy with the work i did today! I'm not done, but the necessary abstractions are in place to write hash aggregation, sort aggregation, and then i'm done except for the optimizer!!!
 
 Right now i'm pretty confident in the external sort implementation, i just haven't tested a sort on multiple columns but i'm quite confident that that works.
+
+
+
+On the train to carleton, i'm gonna try to start chipping away at HashAggregate. SortAggregate will just reuse my sort node.
+
+
+
+The mort important work before I present is:
+- aggregation and joining
+- making good visualization tools
+- making notes of the stuff I want to talk about
+
+
+wow, i actually got to use covariance and contravariance in practice.... maybe I should talk about this in the presentation today? 
+
+OO design and subtyping gets really insanely complicated... and it kinda feels like pointless bureaucratic work at times. 

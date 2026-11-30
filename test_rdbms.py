@@ -1034,6 +1034,40 @@ def test_iterator_merge_implementation():
                 )
 
 
+def test_aggregation():
+
+    with filesystem_with_temporary_directory() as dfs:
+        db = FilesystemDatabase(dfs)
+        with ExecutionContext.cur_database.set(db):
+            with ExecutionContext.memory_budget_tuples.set(45):
+
+                unoptimized_plan('CREATE TABLE abc (a NUM)').eval()
+                unoptimized_plan('INSERT INTO abc (a,b,c) VALUES (1 2 "z") (2 0 "z") (3 3 "c")').eval()
+                
+                result = unoptimized_plan('SELECT COUNT(a) as a1, COUNT(*) as a2 AGGREGATE FROM abc').eval()
+                assert_equal(result[0], (3, 3))
+
+                result = unoptimized_plan('SELECT MAX(a) as a_max, MIN(a) as a_min AGGREGATE FROM abc').eval()
+                assert_equal(result[0], (3, 1))
+
+                result = unoptimized_plan('SELECT MAX(b) as b_max, MIN(b) as b_min AGGREGATE FROM abc').eval()
+                assert_equal(result[0], (3, 0))
+
+                result = unoptimized_plan('SELECT MAX(c) as c_max, MIN(c) as c_min AGGREGATE FROM abc').eval()
+                assert_equal(result[0], ("z", "c"))
+
+                result = unoptimized_plan('SELECT MAX(a) as a_max, MIN(a) as a_min AGGREGATE FROM abc WHERE a<3').eval()
+                assert_equal(result[0], (2, 1))
+
+                result = unoptimized_plan('SELECT AVG(a) as a_avg, AVG(b) as b_avg AGGREGATE FROM abc').eval()
+                assert_equal(result[0], (2, 5/3))
+
+                with expect_failure(TypeError):
+                    unoptimized_plan('SELECT AVG(c) as c_avg AGGREGATE FROM abc').eval()
+
+                result = unoptimized_plan('SELECT AVG(z) as z_avg, c FROM abc GROUP BY c').eval()
+                assert_equal(set(result), set([(3/2, "z"), (3, "c")]))
+
 
 # test runner
 if __name__ == "__main__":

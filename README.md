@@ -1,13 +1,19 @@
 # rdbms
 
-Relational database management system written in python for a bonus assignment in COMP3005 at carleton, for professor Abdelghny Orogat
+Relational database management system written in python for a bonus assignment in COMP3005 at carleton, for professor Abdelghny Orogat.
 
 ZERO ai tools were used in writing this project, not even the gemini bullshit that shows up when you search on google. The assignment explicitly allowed ai tools but i just have so much aura i wanted to do it the hard way
 
-The actual assignment is in rdbms.py, and there are a bunch of tests in test_rdbms.py. Never tested in a windows system but that probably shouldn't matter
+The actual assignment is in rdbms.py, and there are a bunch of tests in test_rdbms.py, repl.py is an interface to play with slq. Never tested in a windows system but that probably shouldn't matter
 
 As of writing this readme, the project is still not done. It's quite difficult! I think I need to pull an all-nighter, perhaps
 
+^ How naive I was.... many dozens of hours later and this project still isn't done, but it's presentable.
+
+
+known problems
+
+- if an error happens during execution, tempfiles can get leaked
 
 
 ----

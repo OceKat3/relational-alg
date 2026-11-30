@@ -47,3 +47,10 @@ intro
 - answer any questions at any time, and anyone can speak up if they also worked on the bonus assignment
 
 
+
+
+
+if i have time
+
+- covariance, contravariance, invariance
+    - python sequene type

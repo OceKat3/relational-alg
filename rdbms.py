@@ -1691,6 +1691,11 @@ class Expr:
         def bake_indices(self):
             for c in self.children():
                 c.bake_indices()
+        def aggregate_step(self):
+            for c in self.children():
+                c.aggregate_step()
+        def eval(self, *a, **kwa) -> int | float | str | bool:
+            raise NotImplementedError(self.__class__.__name__)
 
     class ScalarExpression(ExpressionBase):
         def eval(self, *a, **kwa) -> int | float | str:
@@ -1887,19 +1892,22 @@ class Expr:
             return bool
 
     @dataclass
-    class AggregateFunction():
-        operand: Any
+    class AggregateFunction(ScalarExpression):
+        operand: Expr.ScalarExpression
         
         def children(self): return (self.operand,)
 
-        def send(self, tuple) -> None:
+        def eval(self) -> int | float | str | None: # type: ignore none
             raise NotImplementedError()
-        def flush(self) -> str | int:
+
+        def aggregate_step(self) -> None:
             raise NotImplementedError()
+        
         def typecheck(self) -> Any:
             if SQLContext.in_aggregate_function.get() :
                 raise TypeError(f"cannot use nested aggregation ({self.__class__.__name__.upper()})")
-             
+            return self.operand.typecheck()
+        
     class Max(AggregateFunction):
         operand: Expr.ScalarExpression
         def typecheck(self):
@@ -1908,7 +1916,18 @@ class Expr:
                 t = self.operand.typecheck()
                 assert t in [int, float] or stringy_t(t)
                 return t
-        
+
+        max: int|float|str|None = None
+        def eval(self):
+            m = self.max
+            self.max = None
+            return m
+        def aggregate_step(self):
+            value = self.operand.eval()
+            if self.max is None : 
+                self.max = value
+            else:
+                self.max = max(value, self.max)
         
     class Min(AggregateFunction):
         operand: Expr.ScalarExpression
@@ -1919,6 +1938,18 @@ class Expr:
                 assert t in [int, float] or stringy_t(t)
                 return t
 
+        min: int|float|str|None = None
+        def eval(self):
+            m = self.min
+            self.min = None
+            return m
+        def aggregate_step(self):
+            value = self.operand.eval()
+            if self.min is None : 
+                self.min = value
+            else:
+                self.min = min(value, self.min)
+
     class Avg(AggregateFunction):
         operand: Expr.ScalarExpression
         def typecheck(self):
@@ -1928,15 +1959,44 @@ class Expr:
                 assert t in [int, float]
                 return float
 
+        n: int = 0
+        total: int | float | None = 0
+        def eval(self):
+            if self.total is None : 
+                self.n = 0
+                return None
+
+            avg = self.total / self.n
+            self.total = None
+            self.n = 0
+            return avg
+        def aggregate_step(self) -> None:
+            value = self.operand.eval()
+            self.n += 1
+            self.total += value #type: ignore
+
     @dataclass
     class Count(AggregateFunction):
-        operand: Expr.BooleanExpression | Expr.ScalarExpression | Literal['*']
+        operand: Expr.BooleanExpression | Expr.ScalarExpression | Literal['*'] #type: ignore
         def typecheck(self):
             super().typecheck()
             with SQLContext.in_aggregate_function.set(True):
                 if self.operand == '*' : return int
                 self.operand.typecheck()
                 return int
+
+        n: int = 0
+        
+        def eval(self):
+            avg = self.n
+            self.n = 0
+            return avg
+        def aggregate_step(self) -> None:
+            if self.operand == '*':
+                self.n += 1
+            else :
+                value = self.operand.eval()
+                if bool(value) : self.n += 1
 
 class SQL:
 
@@ -2688,7 +2748,12 @@ class RelationalAlgebra:
                 for expression, _ in self.select_items + ([self.having] if self.having else []) + self.orderby :
                     expression.bake_indices()
             
-            # return Executor.Aggregate()
+            return Executor.HashAggregate(
+                self.operand.to_iterator(),
+                self.by,
+                [x[0] for x in self.select_items + ([self.having] if self.having else []) + self.orderby],
+                self.schema()
+            )
             pass
 
     @dataclass
@@ -2706,8 +2771,43 @@ class RelationalAlgebra:
         def schema(self):
             return self.left.schema() + self.right.schema()
 
+#python has awesome builtin tuple comparison so the key is just another tuple
+#python tuple comparison also happens to happen in the exact order I want????
+def make_expression_evaluator(expression_list:Sequence[Expr.ExpressionBase]):
+    exprs = tuple(expr for expr in expression_list)
+    def eval(tup:tuple):
+        ExpressionContext.current_tuple.set(tup)
+        return tuple(
+            expr.eval() for expr in exprs
+        )
+    return eval
+
+def make_aggregate_evaluator(expression_list:Sequence[Expr.ExpressionBase]):
+    exprs = tuple(expr for expr in expression_list)
+    def aggregate_step(tup:tuple):
+        ExpressionContext.current_tuple.set(tup)
+        return tuple(
+            expr.aggregate_step() for expr in exprs
+        )
+
+    evaluator = make_expression_evaluator(expression_list)
+
+    def flush(tuples: Iterable[tuple]) -> tuple | None :
+        tup = None
+        try :
+            ExpressionContext.current_tuple.set(tup)
+            return evaluator(tuple()) 
+        except (TypeError, IndexError) as e:
+            if last_tuple is None :
+                return None
+            else: raise e
+    
+    return aggregate_step, flush
 
 import operator
+
+from collections.abc import Sequence
+
 class Executor:
 
     class Executable:
@@ -2802,23 +2902,11 @@ class Executor:
         source: Executor.TupleIterator
         source_schema: list[Table.ColDef]
         by: list[SQL.Select.OrderByItem]
-        
-
-        #python has awesome builtin tuple comparison so the key is just another tuple
-        #python tuple comparison also happens to happen in the exact order I want????
-        def get_key_fn(self):
-            exprs = tuple(item.expr for item in self.by)
-            def key(tup:tuple):
-                ExpressionContext.current_tuple.set(tup)
-                return tuple(
-                    expr.eval() for expr in exprs
-                )
-            return key
 
         # https://discuss.python.org/t/reverse-multiple-string-sorting-via-key-function/103820
 
         def sorted(self, tuples:list[tuple]):
-            key = self.get_key_fn()
+            key = make_expression_evaluator([x.expr for x in self.by])
             tuples_with_keys = [(x, key(x)) for x in tuples]
 
             for i, item in reversed(list(enumerate(self.by))) :
@@ -2925,12 +3013,71 @@ class Executor:
                     yield from in_memory
         
 
-
+    @dataclass
     class HashAggregate(TupleIterator):
-        key: Callable[[tuple], tuple] | None
+        operand: Executor.TupleIterator
+
+        # grrrrrr https://hackmd.io/@vickyliin/ry66U__s0
+        # need a covariant collection cause this is basicallay readonly
+        key: Sequence[Expr.ExpressionBase]
+        aggregators: Sequence[Expr.ExpressionBase]
+        schema: list[Table.ColDef]
 
         def tuples(self) -> Generator[tuple, None, None]:
-            pass
+            MEMORY_BUDGET = ExecutionContext.memory_budget_tuples.get()
+            db = ExecutionContext.database()
+            child_generator = self.operand.tuples()
+
+            eval_fn = make_expression_evaluator(self.aggregators)
+            key_fn = make_expression_evaluator(self.key)
+            aggregate_step, flush = make_aggregate_evaluator([*self.key, *self.aggregators])
+
+            with Logging.attribute_io(self.fs_log):
+
+                in_memory: dict[tuple, list[tuple]] = {}
+                #maybe theres a better way to do this, but I make one file for each unique key
+                buckets: dict[tuple, list[Database.TemporaryStore]] = {}
+
+                memory_usage = 0
+                try :
+                    while True:
+                        while memory_usage < MEMORY_BUDGET :
+                            row = next(child_generator)
+                            memory_usage += 1
+                            key = key_fn(row)
+                            if key in in_memory :
+                                in_memory[key].append(row)
+                            else :
+                                in_memory[key] = [row]
+                                memory_usage += 1
+                        
+                        for key in list(in_memory.keys()) :
+                            if key in buckets :
+                                memory_usage -= len(in_memory[key])
+                                memory_usage -= 1
+                                buckets[key].append(db.make_temporary_store(in_memory[key], self.schema))
+                                del in_memory[key]
+                            else :
+                                buckets[key] = []
+                                memory_usage += 1
+
+                        assert memory_usage == len(buckets.keys())
+                        if memory_usage > MEMORY_BUDGET :
+                            raise MemoryError(f'HashAggregate tried to write more than {MEMORY_BUDGET} keys')
+
+                except StopIteration:
+                    pass
+
+                for key in set.union(set(in_memory.keys()), set(buckets.keys())) :
+                    if key in in_memory:
+                        for row in in_memory :
+                            aggregate_step(row)
+                    if key in buckets :
+                        for bucket in buckets[key] :
+                            for row in bucket.retrieve_rows() :
+                                aggregate_step(row)
+                    yield flush()
+
 
     class SortAggregate(TupleIterator):
         key: Callable[[tuple], tuple] | None
