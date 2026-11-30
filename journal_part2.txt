@@ -930,3 +930,18 @@ right now i'm really happy that SQL to relational algebra works, so i just want 
 alright I think i've made some good progress on the Executor and on the FilesystemDatabase implementation.... i had completely forgotten how broken the FilesystemDatabase was lmao
 
 i'm gonna take a bit of a break, and then i need to write some tests for FilesystemDatabase, implement some kind of contextmanager for temporary files (for sorting), and then mayyybe try to turn a simple sql expression into a physical plan
+
+
+i gotta figure out how im gonna make a special case for the translation of stuff like insert and create table... it feels weird to make CREATE TABLE a subclass of TupleIterator because it doesn't iterate through any tuples. I could make an extra layer to the class hierarchy tho, which is a different kind of complexity. I think i'll do that, since the types will work out.
+
+In SQL: SQLNode is generic and has a create_relational_action method, Query is for tuple stuff
+In relational algebra: Action is generic and has a create_executable method, RelationalGuy is for tuple stuff
+In executor: Executable is generic and has eval(), TupleIterator is for tuple stuff
+
+This is honestly a really disgusting class hierarchy, but it's whatever I can deal with the spaghetti for now. Inheritance sucks lmao, this is like five million layers of indirection
+
+
+Now I gotta implement some more executor classes.... this is the last hard part. Also I need to write the code for baking attributes. I've had this idea that, like, during execution, Attributes will have no idea about the schema or anything, and they just know the precice index in the tuple to look in to get their value... but in order to know that index, they have to calculate it! So every relational algebra node with expressions is gonna have to 'bake' the indices into their attributes. 
+
+BUT! attributes are in big nested expression trees, so baking really needs to be a structurally recursive function in Expression.ScalarExpression and Expression.BooleanExpression
+

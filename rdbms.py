@@ -1532,13 +1532,20 @@ class Logging:
     
 class Expr:
 
-    class ScalarExpression:
+    class ExpressionBase:
+        def children(self) -> tuple[Expr.ExpressionBase, ...] :
+            raise NotImplementedError()
+        def bake_indices(self):
+            for c in self.children():
+                c.bake_indices()
+
+    class ScalarExpression(ExpressionBase):
         def eval(self, *a, **kwa) -> int | float | str:
             raise NotImplementedError()
         def typecheck(self) -> type[int]|type[float]|type[str]|t_varchar:
             raise NotImplementedError()
 
-    class BooleanExpression:
+    class BooleanExpression(ExpressionBase):
         def eval(self, *a, **kwa) -> bool:
             raise NotImplementedError()
         def typecheck(self) -> type[bool]:
@@ -1549,6 +1556,8 @@ class Expr:
     @dataclass
     class Booleanify(BooleanExpression):
         operand: SQL.Attribute
+        def children(self):  return (self.operand,)
+
         def eval(self, *a, **kwa) -> bool:
             return bool(self.operand.eval())
         def typecheck(self) -> type[bool]:
@@ -1562,6 +1571,8 @@ class Expr:
     class BinaryScalarExpression(ScalarExpression):
         left:Expr.ScalarExpression
         right:Expr.ScalarExpression
+
+        def children(self): return (self.left, self.right)
 
         verb:str = ''
         def operation(self, x, y) -> int | float | str : raise NotImplementedError()
@@ -1615,6 +1626,9 @@ class Expr:
     @dataclass
     class Unm(ScalarExpression):
         arg:Expr.ScalarExpression
+
+        def children(self): return (self.arg,)
+
         def eval(self, *a, **kwa) -> int | float:
             arg = self.arg.eval(*a, **kwa)
             return -arg #type: ignore
@@ -1628,6 +1642,8 @@ class Expr:
     class BinaryCondition(BooleanExpression):
         left: Expr.ScalarExpression
         right: Expr.ScalarExpression
+
+        def children(self): return (self.left, self.right)
 
         def operation(self, x, y) -> bool: raise NotImplementedError()
 
@@ -1655,6 +1671,8 @@ class Expr:
 
     @dataclass
     class BinaryBooleanExpression(BooleanExpression):
+        def children(self): return (self.left, self.right)
+
         left: Expr.BooleanExpression
         right: Expr.BooleanExpression
 
@@ -1679,6 +1697,8 @@ class Expr:
     class Not(BooleanExpression):
         operand: Expr.BooleanExpression
 
+        def children(self): return (self.operand,)
+
         def eval(self, *a, **kwa) -> bool:
             return not self.operand.eval(*a, **kwa)
         def typecheck(self):
@@ -1690,6 +1710,9 @@ class Expr:
     class ScalarLiteral(ScalarExpression):
         val: str | float | int
         sqltype: type[int] | type[float] | type[str] | t_varchar
+
+        def children(self): return tuple()
+
         def eval(self, *a, **kwa) -> int | float | str:
             return self.val
         
@@ -1701,6 +1724,8 @@ class Expr:
     @dataclass
     class BooleanLiteral(BooleanExpression):
         val: bool
+        def children(self): return tuple()
+
         def eval(self, *a, **kwa) -> bool:
             return self.val
         
@@ -1711,6 +1736,9 @@ class Expr:
     @dataclass
     class AggregateFunction():
         operand: Any
+        
+        def children(self): return (self.operand,)
+
         def send(self, tuple) -> None:
             raise NotImplementedError()
         def flush(self) -> str | int:
@@ -1764,25 +1792,29 @@ class SQL:
         def typecheck(self) -> Any:
             raise NotImplementedError()
 
-        def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy :
+        def create_action(self) -> RelationalAlgebra.Action :
             raise NotImplementedError(self.__class__.__name__)
+        def create_relational_guy(self) -> RelationalAlgebra.
 
     @dataclass
     class ChainStatements(SQLNode):
 
-        statements: list[SQL.Select | SQL.CreateTable | SQL.Insert]
+        statements: list[SQL.SQLNode]
 
         def typecheck(self):
             for statement in self.statements[:-1] :
                 statement.typecheck()
             return self.statements[-1].typecheck()
 
-        def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
-            return super().create_relational_guy()
+        def create_action(self) -> RelationalAlgebra.Action:
+            return RelationalAlgebra.ReturnLast([x.create_action() for x in self.statements]) 
 
     class Query(SQLNode):
         def typecheck(self) -> list[Table.ColDef]:
             raise NotImplementedError()
+        
+        def create_action(self) -> RelationalAlgebra.Action:
+            return self.create_relational_guy()
         
     @dataclass
     class Select(Query):
@@ -2039,24 +2071,19 @@ class SQL:
                 )
             
             return relation
-
-                
-            
                 
     
     @dataclass
-    class Subquery(SQLNode):
+    class Subquery(Query):
         query: SQL.Query
         rename: str
 
-        def typecheck(self) -> Table:
+        def typecheck(self) -> list[Table.ColDef]:
             assert self.rename is not None
             #no correlated subqueries
             with SQLContext.tables.set([]) :
-                return Table(
-                    self.rename,
-                    self.query.typecheck()
-                )
+                return self.query.typecheck()
+                
         @property
         def name(self) : 
             return self.rename
@@ -2065,7 +2092,7 @@ class SQL:
             return RelationalAlgebra.RenameRelation(self.rename, self.query.create_relational_guy())
     
     @dataclass
-    class Join(SQLNode):
+    class Join(Query):
         joinee: SQL.Subquery | SQL.TableName
         opname: Literal["INNER"] | Literal["LEFT"] | Literal["CROSS"]
         on: Expr.BooleanExpression
@@ -2073,16 +2100,17 @@ class SQL:
         def compute_table(self):
             return self.joinee.typecheck()
 
-        def typecheck(self) -> None:
+        def typecheck(self):
             assert self.on.typecheck() == bool
             assert self.opname in ["INNER", "LEFT", "CROSS"], f"invalid join, {self.opname}"
+            return []
 
         def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
             raise NotImplementedError()
 
     # natural inner join
     @dataclass
-    class CommaJoin(SQLNode):
+    class CommaJoin(Query):
         joinee: SQL.Subquery | SQL.TableName
         cols_in_common: list[Table.ColDef] | None = None
         left_table_name:str | None = None
@@ -2092,9 +2120,9 @@ class SQL:
             self.left_table_name = left_table.name
             self.cols_in_common = []
 
-            right_table = self.joinee.typecheck()
+            right_schema = self.joinee.typecheck()
             left = dict((c.name, c) for c in left_table.schema)
-            right = dict((c.name, c) for c in right_table.schema)
+            right = dict((c.name, c) for c in right_schema)
 
             key_overlap = set(left.keys()).intersection(right.keys())
 
@@ -2110,10 +2138,10 @@ class SQL:
                 left[shared_colname].hidden = True
                 right[shared_colname].type = resultant_type
             
-            return right_table
+            return right_schema
 
-        def typecheck(self) -> None:
-            pass
+        def typecheck(self):
+            return []
 
     @dataclass
     class Insert(SQLNode):
@@ -2167,7 +2195,9 @@ class SQL:
                     if isinstance(item, Expr.ScalarLiteral) and isinstance(item_type, tuple) and isinstance(coldef.type, tuple) :
                         if item_type[1] > coldef.type[1] :
                             raise TypeError(f'string exceeds the size limit of VARCHAR({coldef.type[1]}): "{item.val}" ')
-            
+        
+        def create_action(self) -> RelationalAlgebra.Action:
+            return RelationalAlgebra.Wrap(Executor.InsertInto())
                 
             
     @dataclass
@@ -2192,6 +2222,9 @@ class SQL:
         @property
         def table(self):
             return Table(self.tablename, self.coldefs)
+
+        def create_action(self) -> RelationalAlgebra.Action:
+            return RelationalAlgebra.Wrap(Executor.CreateTable())
         
     @dataclass
     class Attribute(Expr.ScalarExpression):
@@ -2264,7 +2297,7 @@ class SQL:
 
     
     @dataclass
-    class TableName(SQLNode):
+    class TableName(Query):
         original_name: str
         table: Table | None = None
         rename: str | None = None
@@ -2284,7 +2317,7 @@ class SQL:
             return RelationalAlgebra.ScanTable(self.table, self.original_name)
 
     @dataclass
-    class SetOperator(SQLNode):
+    class SetOperator(Query):
         left: SQL.Query
         right: SQL.Query
         operator: Literal['UNION'] | Literal['UNION ALL'] | Literal['INTERSECT'] | Literal['EXCEPT']
@@ -2323,43 +2356,59 @@ class SQL:
 
             return self.check_schemas_compatible(left, right)
             
-# def schema_find(schema: list[Table.ColDef], attribute:SQL.Attribute) -> Table.ColDef | None :
-#     return next((c for c in schema if c.name.split == name), None)
-# def schema_find_assert(schema: list[Table.ColDef], attribute:SQL.Attribute):
-#     res = schema_find(schema, attribute)
-#     assert res
-#     return res
+
+
 
 class RelationalAlgebra:
 
-    class RelationalGuy():
+    class Action:
+        def to_executable(self) -> Executor.Executable :
+            raise NotImplementedError()
+    
+    @dataclass
+    class ReturnLast(Action):
+        statements: list[RelationalAlgebra.Action]
+
+        def to_executable(self) -> Executor.Executable:
+            return Executor.ReturnLast(
+                [s.to_executable() for s in self.statements]
+            )
+
+    @dataclass
+    class Wrap(Action):
+        executable: Executor.Executable
+        def to_executable(self):
+            return self.executable
+
+    class RelationalGuy(Action):
         def __hash__(self):
             return hash(repr(self))
 
         def schema(self) -> list[Table.ColDef]:
             raise NotImplementedError()
 
-        def to_executable(self) -> Executor.TupleIterator :
-            raise NotImplementedError()
+        def to_iterator(self) -> Executor.TupleIterator :
+            raise NotImplementedError()    
 
-    @dataclass
-    class ReturnLast(RelationalGuy):
-        statements: list[RelationalAlgebra.RelationalGuy]
-
-        def schema(self):
-            return self.statements[-1].schema();
+        def to_executable(self) -> Executor.Executable:
+            return Executor.Query(self.to_iterator())
 
     @dataclass
     class ScanTable(RelationalGuy):
         table: Table
         original_name: str
+
         def schema(self):
             return self.table.anonymous_coldefs()
+        def to_iterator(self) -> Executor.TupleIterator:
+            return Executor.Scan(self.original_name, self.table.schema)
 
     @dataclass
     class OneEmptyRow(RelationalGuy):
         def schema(self):
             return []
+        def to_iterator(self):
+            return Executor.OneEmptyRow()
 
     @dataclass
     class Select(RelationalGuy):
@@ -2446,18 +2495,12 @@ class RelationalAlgebra:
         def schema(self):
             return self.left.schema() + self.right.schema()
 
-    class Insert(RelationalGuy):
-        def schema(self):
-            return []
-    class DropTable(RelationalGuy):
-        def schema(self):
-            return []
-    class Analyze(RelationalGuy):
-        def schema(self):
-            return []
-
 
 class Executor:
+
+    class Executable:
+        def eval_repl(self):
+            raise NotImplementedError()
 
     class TupleIterator:
         tuples_out: int = 0
@@ -2470,16 +2513,33 @@ class Executor:
             raise NotImplementedError()
 
     @dataclass
+    class Query(Executable):
+        tuples: Executor.TupleIterator
+
+        def eval_repl(self):
+            # TODO table style printing
+            pprint(list(self.tuples.tuples()))
+
+    @dataclass
+    class ReturnLast(Executable):
+        plans: list[Executor.Executable]
+
+    @dataclass
     class Scan(TupleIterator):
         tablename: str
+        schema: list[Table.ColDef]
 
         def tuples(self) -> Generator[tuple]:
             db = ExecutionContext.cur_database.get()
             assert db
             with Logging.attribute_io(self.fs_log):
-                for row in db.read_rows_from_table(self.tablename) :
+                for row in db.read_rows_from_table(self.tablename, self.schema) :
                     self.tuples_out += 1
                     yield row
+
+    @dataclass
+    class OneEmptyRow(TupleIterator):
+        def tuples(self): yield from []
 
     @dataclass
     class Select(TupleIterator):
