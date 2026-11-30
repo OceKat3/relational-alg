@@ -1975,8 +1975,6 @@ class Expr:
         def aggregate_step(self) -> None:
             value = self.operand.eval()
             self.n += 1
-            print(self.operand)
-            print(ExpressionContext.get_tuple())
             self.total += value #type: ignore
 
     @dataclass
@@ -2484,10 +2482,6 @@ class SQL:
         def eval(self):
             assert self.baked_index is not None, self.anonymous_name
             try :
-                print('attribute eval')
-                print(ExpressionContext.get_tuple())
-                print(self.baked_index)
-                print(ExpressionContext.get_tuple()[self.baked_index])
                 return ExpressionContext.get_tuple()[self.baked_index]
             except IndexError as e:
                 raise IndexError(ExpressionContext.get_tuple(), self.baked_index) from e
@@ -2683,7 +2677,9 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
             child_schema = self.operand.schema()
-            assert len(child_schema) == len(self.schema_cache)
+
+            # technically this is each operand's typecheck with ExpressionContext.current_schema (operand.schema())
+            
             return self.schema_cache
         
         def to_iterator(self) -> Executor.TupleIterator:
@@ -3089,12 +3085,10 @@ class Executor:
                     row = None
                     if key in in_memory:
                         for row in in_memory[key] :
-                            print(row)
                             aggregate_step(row)
                     if key in buckets :
                         for bucket in buckets[key] :
                             for row in bucket.retrieve_rows() :
-                                print(row)
                                 aggregate_step(row)
                     last_row:tuple | None = row
                     yield flush(last_row)

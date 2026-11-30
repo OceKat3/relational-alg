@@ -1045,4 +1045,5 @@ Select(items=[SQL.Select.Item(value=None, rename='a_avg'),
 
 Wow i think i'm just missing SqlTreeReducer logic for some aggregate functions... yeah, the rule for Expr.Avg was matching "MIN", that's one hell of a blunder
 
+I so many little blunders in the implementation of aggregation... i'm glad i'm testing so much to catch these bugs
 

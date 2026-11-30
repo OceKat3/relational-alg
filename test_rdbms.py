@@ -860,7 +860,6 @@ def unoptimized_plan(query: str):
     sql.typecheck()
     action = sql.create_action()
     plan = action.to_executable()
-    pprint(action)
 
     return plan
 
@@ -1085,9 +1084,6 @@ def test_this_specific_aggregation_guy():
         with ExecutionContext.cur_database.set(ABC_DATABASE_SCHEMA) :
             sql.typecheck()
 
-# test_this_specific_aggregation_guy()
-test_aggregation()
-quit()
 
 # test runner
 if __name__ == "__main__":
