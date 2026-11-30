@@ -1,0 +1,39 @@
+nov 30 lecture
+comp3005
+
+
+intro
+
+- thank you to professor Orogat for giving me so much time and giving me this opportunity
+
+- https://www.youtube.com/live/7kun8c49514
+
+- i really don't want to spend the whole presentation just talkibng about myself and this project, i want you (audience) to come out having learned something new. I want to encourage YOU to take on bigger projects yourself too
+
+- journaling and rubber ducking
+
+- typed programming languages are overpowered, i wish python had a stronger type system and syntax sugar for pattern matching
+
+- software engineering techniques and design patterns, modularity, good places to use polymorphism, how to write 4000 lines of code
+    - storage engine implementation
+
+- test driven development, unit testing, regression testing, and e2e testing
+
+- good visualization tools make debugging easy
+    - python is really good at this e.g. @dataclass, pprint
+
+- hard problems
+    - parsing
+    - name resolution
+    - caching
+    - good OO design
+        - in a month im not gonna know what any of my classes mean
+    - optimization
+
+- (almost) no comments, code should speak for itself
+
+- not using ai
+
+- answer any questions at any time, and anyone can speak up if they also worked on the bonus assignment
+
+
