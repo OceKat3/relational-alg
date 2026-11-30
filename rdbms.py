@@ -767,7 +767,8 @@ class LRUCache(Generic[LRU_KEY, LRU_VALUE]):
         return old_data
 
     def delete_keys(self, predicate:Callable[[LRU_KEY], bool]):
-        for k in self.cache_index.keys() :
+        keys = list(self.cache_index.keys())
+        for k in keys :
             if predicate(k):
                 del self.cache_index[k]
 
@@ -1544,7 +1545,6 @@ class FilesystemDatabase(Database):
                 return file
             except FileExistsError:
                 pass
-
     
     def make_temporary_store(self, rows: Iterable[tuple], schema:list[Table.ColDef]) -> TemporaryFile:
         
@@ -2857,6 +2857,7 @@ class Executor:
             try :
                 tup2 = next(in2)
             except StopIteration:
+                yield tup1
                 yield from in1
                 return
 
@@ -2867,6 +2868,7 @@ class Executor:
                         yield tup1
                         tup1 = next(in1)
                 except StopIteration:
+                    yield tup2
                     yield from in2
                     return
 
@@ -2875,6 +2877,7 @@ class Executor:
                         yield tup2
                         tup2 = next(in2)
                 except StopIteration:
+                    yield tup1
                     yield from in1
                     return
 
@@ -2895,7 +2898,6 @@ class Executor:
                             in_memory.append(next(child_generator))
 
                         in_memory = self.sorted(in_memory)
-                        print(f'creating temporary file with {len(in_memory)} rows')
                         temporary_files.append(db.make_temporary_store(in_memory, self.source_schema))
 
                 except StopIteration:
@@ -2916,7 +2918,9 @@ class Executor:
                     temporary_files.append(newfile)
 
                 if len(temporary_files) == 1:
-                    yield from self.merge(temporary_files[0].retrieve_rows(), in_memory)
+                    file = temporary_files.pop()
+                    yield from self.merge(file.retrieve_rows(), in_memory)
+                    file.deallocate()
                 else:
                     yield from in_memory
         
