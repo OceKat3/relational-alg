@@ -1326,7 +1326,8 @@ class FilesystemDatabase(Database):
         yield from map(deserializer, self.read_records(name))
 
     def create_table(self, table: Table):
-    
+        if table.name == 'catalog' : raise TypeError('catalog is a protected table name')
+
         existing_table = self.get_table_by_name(table.name)
         if existing_table is not None : 
             raise TypeError(f'Table already exists: {table.name}')
@@ -1425,6 +1426,7 @@ class FilesystemDatabase(Database):
         return serializer
 
     def get_table_by_name(self, name:str) -> Table | None:
+        if name == 'catalog' : return None
         with self.landlord.lease_file('catalog') as catalog :
             catalog = HeapDatastore(catalog)
             for tabledef in catalog.iter_records() :
@@ -2321,12 +2323,12 @@ class SQL:
 
             return self.check_schemas_compatible(left, right)
             
-def schema_find(schema: list[Table.ColDef], name:str) -> Table.ColDef | None :
-    return next(c for c in schema if c.name == name)
-def schema_find_assert(schema: list[Table.ColDef], name:str):
-    res = schema_find(schema, name)
-    assert res
-    return res
+# def schema_find(schema: list[Table.ColDef], attribute:SQL.Attribute) -> Table.ColDef | None :
+#     return next((c for c in schema if c.name.split == name), None)
+# def schema_find_assert(schema: list[Table.ColDef], attribute:SQL.Attribute):
+#     res = schema_find(schema, attribute)
+#     assert res
+#     return res
 
 class RelationalAlgebra:
 
@@ -2418,8 +2420,10 @@ class RelationalAlgebra:
             child_schema = self.operand.schema()
 
             out_schema = []
-
-            out_schema += [schema_find_assert(child_schema, attribute.col) for attribute in self.by]
+            try :
+                out_schema += [attribute.resolve_anonymous(child_schema) for attribute in self.by]
+            except StopIteration :
+                raise TypeError(f'could not find one of these columns: {self.by} in the context {[x.name for x in child_schema]}')
             out_schema += [x[1] for x in self.select_items]
             if self.having:
                 out_schema += [self.having[1]]

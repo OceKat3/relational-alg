@@ -21,7 +21,23 @@ COMPANY_DATABASE_SCHEMA = MockDatabaseSchemaOnly.from_tables(
     employees=[
         ("eid", int),
         ("managerid", int),
-        ("name", ("varchar", 64)), 
+        ("name", ("varchar", 64))
+    ],
+    employee_departments=[
+        ("eid", int),
+        ("did", ("varchar",10))
+    ],
+    departments=[
+        ("did", ("varchar", 10)),
+        ("deptname", ("varchar", 128)),
+    ]
+)
+
+COMPANY_DATABASE_SCHEMA_2 = MockDatabaseSchemaOnly.from_tables(
+    employees=[
+        ("eid", int),
+        ("managerid", int),
+        ("name", ("varchar", 64)),
         ("salary", int)
     ],
     employee_departments=[
@@ -292,7 +308,7 @@ def test_typecheck_insert_into_2():
 
 
 from rdbms import FilesystemDatabase, InMemoryFilesystem
-def test_memory_db_1():
+def test_database_1():
 
     db = FilesystemDatabase(InMemoryFilesystem())
 
@@ -361,9 +377,16 @@ def test_memory_fs():
     _test_filesystem(mfs)
 
 def test_disk_fs():
+    with filesystem_with_temporary_directory() as dfs :
+        _test_filesystem(dfs)
+
+@contextmanager
+def filesystem_with_temporary_directory() :
     dfs = OnDiskFileystem(directory="test_data/")
     dfs.clean_directory()
-    _test_filesystem(dfs)
+    yield dfs
+    dfs.clean_directory()
+
 
 import os
 def test_disk_filesystem_creates_directory():
@@ -781,7 +804,7 @@ def test_relational_basic():
     ]
 
     for document in documents:
-        with ExecutionContext.cur_database.set(COMPANY_DATABASE_SCHEMA) :
+        with ExecutionContext.cur_database.set(COMPANY_DATABASE_SCHEMA_2) :
             print(document)
 
             sql = ast(document)
@@ -794,8 +817,40 @@ def test_relational_basic():
             pprint(root.schema())
 
 
-test_relational_basic()
-quit()
+def test_database_create_and_read_tables():
+
+    with filesystem_with_temporary_directory() as dfs:
+        for fs in [InMemoryFilesystem(), dfs] :
+            db = FilesystemDatabase(fs)
+
+            table_a = Table('a', [Table.ColDef('col', ('varchar', 64))])
+            db.create_table(table_a)
+            assert_equal(db.get_table_by_name('a'), table_a)
+            assert_equal(db.get_table_by_name('b'), None)
+            assert_equal(db.get_table_by_name('catalog'), None)
+
+            with expect_failure(TypeError) :
+                db.create_table(Table('catalog', []))
+
+            with expect_failure(TypeError):
+                db.create_table(table_a)
+
+from rdbms import Database
+def test_database_create_and_write_tuples():
+
+    with filesystem_with_temporary_directory() as dfs:
+        for fs in [InMemoryFilesystem(), dfs] :
+            db = FilesystemDatabase(fs)
+
+            table_a = Table('a', [Table.ColDef('s', ('varchar', 64))])
+            db.create_table(table_a)
+            rows = [('asdasdasdasd',), ('sdfrgshdfguihsdf',), ('sdrguihe rst9iy4triufg hu',)]
+            db.write_rows_to_table('a', rows, table_a.schema)
+
+            assert_equal(set(db.read_rows_from_table('a', table_a.schema)), set(rows))
+
+
+
 
 # test runner
 if __name__ == "__main__":
@@ -808,4 +863,4 @@ if __name__ == "__main__":
         except BaseException as e:
             print(f'(!) test failed: {name}')
             print(type(e), e)
-            raise e
+            raise e 
