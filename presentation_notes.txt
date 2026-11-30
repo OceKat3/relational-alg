@@ -19,6 +19,13 @@ intro
 
 - test driven development, unit testing, regression testing, and e2e testing
 
+- be creative with control flow, languages like python/ruby/lua/go give you unique ways to organize a program
+    - exception handling is good for clean code but bad for performance
+        - bad for performance: https://stackoverflow.com/questions/2522005/cost-of-exception-handlers-in-python
+    - context managers in python
+    - iterators and generators in python
+    - functional programming
+
 - good visualization tools make debugging easy
     - python is really good at this e.g. @dataclass, pprint
 
@@ -33,6 +40,8 @@ intro
 - (almost) no comments, code should speak for itself
 
 - not using ai
+    - the purpose of university
+    - the purpose of life
 
 - answer any questions at any time, and anyone can speak up if they also worked on the bonus assignment
 

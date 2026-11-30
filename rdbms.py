@@ -538,6 +538,9 @@ class Filesystem:
         def size_blocks(self) -> int:
             raise NotImplementedError()
 
+        def remove(self):
+            raise NotImplementedError()
+
         def __len__(self): return self.size_blocks()
         
     def open(self, filename:str, create_new_file:bool = True) -> File:
@@ -554,9 +557,13 @@ class InMemoryFilesystem(Filesystem):
 
         blocks: list[bytes]
         open_count: int = 0
+        fs:InMemoryFilesystem 
+        filename: str
 
-        def __init__(self):
+        def __init__(self, fs:InMemoryFilesystem, filename: str):
             self.blocks = []
+            self.fs = fs
+            self.filename = filename
 
         def read_block(self, i:int):
             Logging.emit_page_read()
@@ -587,6 +594,8 @@ class InMemoryFilesystem(Filesystem):
         def size_blocks(self):
             return len(self.blocks)
 
+        def remove(self):
+            del self.fs.files[self.filename]
 
     def open(self, filename:str, create_new_file:bool = True):
         if filename in self.files :
@@ -595,7 +604,7 @@ class InMemoryFilesystem(Filesystem):
             return file
         else:
             if create_new_file :
-                file = self.InMemoryFile()
+                file = self.InMemoryFile(self, filename)
                 self.files[filename] = file
                 file.open_count += 1
                 return file
@@ -616,6 +625,7 @@ class OnDiskFileystem(Filesystem):
     @dataclass
     class OnDiskFile(Filesystem.File):
         io:io.BufferedRandom
+        path: str
 
         def read_block(self, i:int):
             Logging.emit_page_read()
@@ -638,6 +648,9 @@ class OnDiskFileystem(Filesystem):
             self.io.seek(0, os.SEEK_END)
             return self.io.tell() // BLOCK_SIZE
 
+        def remove(self):
+            os.remove(self.path)
+
     def fix_directory(self):
         if self.directory[-1] not in ('/', '\\') : self.directory += '/'
 
@@ -648,14 +661,14 @@ class OnDiskFileystem(Filesystem):
                 os.makedirs(self.directory)
             except FileExistsError :
                 pass
-        
-        # file = open(self.directory + filename + self.extension, 'ab+' if create_new_file else 'rb+') # append in binary
-        file = os.fdopen(os.open(self.directory + filename + self.extension, os.O_RDWR | (os.O_CREAT * create_new_file)), 'rb+')
+
+        path = self.directory + filename + self.extension
+        file = os.fdopen(os.open(path, os.O_RDWR | (os.O_CREAT * create_new_file)), 'rb+')
         assert isinstance(file, io.BufferedRandom)
         assert file.seekable()
         assert file.writable()
         assert file.readable()
-        return self.OnDiskFile(file)
+        return self.OnDiskFile(file, path)
 
     def clean_directory(self):
         self.fix_directory()
@@ -751,6 +764,16 @@ class LRUCache(Generic[LRU_KEY, LRU_VALUE]):
         self.move_to_front(node)
         self.cache_index[key] = node
         return old_data
+
+    def delete_keys(self, predicate:Callable[[LRU_KEY], bool]):
+        for k in self.cache_index.keys() :
+            if predicate(k):
+                del self.cache_index[k]
+
+    def delete_key(self, k:LRU_KEY):
+        if k in self.cache_index :
+            del self.cache_index[k]
+
 
     def move_to_front(self, node:CacheItem[LRU_KEY, LRU_VALUE]):
         if node is self.most_recently_used : return
@@ -897,12 +920,11 @@ class Landlord:
             else :
                 self.page_cache.set(page_key, bytearray(data))
 
-        # def append_page(self, data:bytes|bytearray) -> int:
-        #     n = self.file.size_blocks()
-        #     self.write_page(n, data)
-        #     return n
+        def remove(self):
+            self.file.remove()
+            self.landlord.page_cache.delete_keys(lambda key : key[0] == self.filename)
+            self.landlord.file_cache.delete_key(self.filename)
 
-            
 
     @contextmanager
     def lease_file(self, filename:str):
@@ -928,7 +950,6 @@ INTCONFIG = {"byteorder": "little", "signed": False}
 
 
 # assignment says we have to use slotted/directory format
-# maybe eventually SlottedPage and DirectoryPage can be the same abstraction
 
 class PageFullException(BaseException):
     pass
@@ -984,15 +1005,15 @@ class SlottedPage:
 
     @page_id.setter
     def page_id(self, val:int):
-        modified = True
+        self.modified = True
         self.raw[:4] = val.to_bytes(**INTCONFIG, length=4)
     @slot_count.setter
     def slot_count(self, val:int):
-        modified = True
+        self.modified = True
         self.raw[4:6] = val.to_bytes(**INTCONFIG, length=2)
     @free_end.setter
     def free_end(self, val:int):
-        modified = True
+        self.modified = True
         self.raw[6:8] = val.to_bytes(**INTCONFIG, length=2)
 
 
@@ -1060,7 +1081,7 @@ class DirectoryPage:
     modified:bool = False
 
     def __init__(self, raw:bytearray | None = None) -> None:
-        if not raw : modified = True
+        if not raw : self.modified = True
         self.raw = raw or bytearray(b'\0'*BLOCK_SIZE)
 
     HEADER_SIZE=10
@@ -1072,7 +1093,7 @@ class DirectoryPage:
         self.page_id = page_id
         self.next_dir_page = None
         self.entry_count = 0
-        modified = True
+        self.modified = True
 
     @property
     def page_id(self) -> int:
@@ -1278,6 +1299,58 @@ class HeapDatastore:
         print('\n')
         print('\n\n'.join(f'page {i}:\n{page}' for i, page in enumerate(pages)))
 
+@dataclass
+class LinearDatastore:
+    file: Landlord.RentedFile
+
+    def ovewrite_records(self, records_iterable:Iterable[bytes]):
+
+        def check_record(r):
+            if len(r) > SlottedPage.MAX_RECORD_SIZE :
+                raise TooBigException(f"attempted to insert record longer than {SlottedPage.MAX_RECORD_SIZE}")
+            return r
+        
+        records = iter(records_iterable)
+        records = map(check_record, records)
+        
+        try :
+            record = next(records)
+        except StopIteration :
+            return
+
+        page_idx: int = 0
+        try :
+            while True :
+                with self.file.lease_slotted_page(page_idx) as page:
+                    page.initialize(page_idx)
+                    try :
+                        while True:
+                            page.add_record(record)
+                            record = next(records)
+                    except PageFullException :
+                        page_idx += 1
+
+        except StopIteration:
+            with self.file.lease_slotted_page(0) as page :
+                # page_id not meant to store this information but we need to know the number of pages when reading
+                # page_idx is the id of the last page with anything in it
+                page.page_id = page_idx
+            
+            return
+
+    def iter_records(self) -> Generator[bytes]:
+        if self.file.file.size_blocks() == 0 :
+            yield from []
+            return
+
+        with self.file.lease_slotted_page(0) as page :
+            highest_page = page.page_id
+
+        for page_idx in range(highest_page+1) :
+            with self.file.lease_slotted_page(page_idx) as page :
+                yield from page.iter_records()
+        
+
 
 class Database:
 
@@ -1292,7 +1365,7 @@ class Database:
 
     def create_table(self, table:Table):
         raise NotImplementedError()
-
+        
 class FilesystemDatabase(Database):
 
     landlord: Landlord 
@@ -1437,6 +1510,23 @@ class FilesystemDatabase(Database):
                     print(f'possibly corrupted table: {tabledef}, {e}')
         
         return None
+
+    @dataclass
+    class TemporaryStore:
+        rented_file: Landlord.RentedFile
+        deallocated: bool = False
+
+        @staticmethod
+        def from_rows(rows: Iterable[tuple], schema:list[Table.ColDef]) -> TemporaryStore:
+            pass
+
+        def deallocate(self):
+            if not deallocated : 
+                self.rented_file.remove()
+                self.deallocated = True
+
+        def __delete__(self, instance):
+            self.deallocate()
 
 
 @dataclass

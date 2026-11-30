@@ -871,8 +871,34 @@ def test_database_e2e_simple():
 
             pprint(result)
 
-test_database_e2e_simple()
-quit()
+from rdbms import LinearDatastore
+def test_linear_datastore():
+
+    with filesystem_with_temporary_directory() as fs :
+        landlord = Landlord(fs)
+
+        records = [
+            bytes(c, encoding="utf-8") * random.randint(10, 30)
+            for c in '0123456789'
+        ] * 180
+
+        with landlord.lease_file('asdasdasdasd') as tempfile :
+            datastore = LinearDatastore(tempfile)
+
+            datastore.ovewrite_records(records)
+
+            assert_equal(list(datastore.iter_records()), records)
+
+        records = records[:len(records)//2]
+
+        with landlord.lease_file('asdasdasdasd') as tempfile :
+            datastore = LinearDatastore(tempfile)
+
+            datastore.ovewrite_records(records)
+
+            assert_equal(list(datastore.iter_records()), records)
+
+
 
 # test runner
 if __name__ == "__main__":

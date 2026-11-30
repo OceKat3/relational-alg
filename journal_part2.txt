@@ -945,3 +945,20 @@ Now I gotta implement some more executor classes.... this is the last hard part.
 
 BUT! attributes are in big nested expression trees, so baking really needs to be a structurally recursive function in Expression.ScalarExpression and Expression.BooleanExpression
 
+
+
+Alright, I just took a big long break after getting one (1) sql expression to run in the test file.... there is lots of work to go still.
+
+I don't think i will get everything done tonight, so I need to prioritize. I already spent some time preparing an outline of the lecture tomorrow... I think the best I can do right now is to get joins working, and then sorting and aggregation. Those are all operations that might need temporary files, and need to calculate when they've used too much memory. so probably a good place to start would be some temporary file allocation. 
+
+HeapDatastore does not guarante maintaining the insertion order, so I can't use it for external sort. I think it makes sense to introduce a new abstraction, LinearDatastore, that does maintain insertion order, specifically just for use in temporary files. to make my life simple i think i'll just make it a list of SlottedPages, with an optional argument to the SlottedPages.add_record function to make sure that new records go in the right order
+
+Then, the Database should provide an abstraction for a temporary file... i don't think this should be a context manager because the join/sort algorithms will be written with while loops instead of recursively. So i have to be extra careful to deallocate temporary files. If i were really crazy I would make a context manager like this:
+
+with db.tempFileAllocator() as tempfiles: 
+    l = tempfiles.newLinearDatastore()
+
+which automatically closes all files at the end. But that's so much work so i probably wont do it
+
+Once temporary files are good to go, then i think external merge sort is the most straightforward to start with. I should also implement Limit while i'm at it because that seems trivial
+
