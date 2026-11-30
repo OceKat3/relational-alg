@@ -35,6 +35,7 @@ intro
     - caching
     - good OO design
         - in a month im not gonna know what any of my classes mean
+        - hard to do abstract classes in python becase you don't get warnings about unimplemented methods
     - optimization
 
 - (almost) no comments, code should speak for itself

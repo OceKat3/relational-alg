@@ -543,7 +543,7 @@ class Filesystem:
 
         def __len__(self): return self.size_blocks()
         
-    def open(self, filename:str, create_new_file:bool = True) -> File:
+    def open(self, filename:str, create_new_file:bool = True, exclusive:bool = False) -> File:
         raise NotImplementedError()
 
 
@@ -597,8 +597,10 @@ class InMemoryFilesystem(Filesystem):
         def remove(self):
             del self.fs.files[self.filename]
 
-    def open(self, filename:str, create_new_file:bool = True):
+    def open(self, filename:str, create_new_file:bool = True, exclusive:bool = False):
         if filename in self.files :
+            if exclusive : raise FileExistsError(f'file {filename} exists')
+
             file = self.files[filename]
             file.open_count += 1
             return file
@@ -610,7 +612,6 @@ class InMemoryFilesystem(Filesystem):
                 return file
             else:
                 raise FileNotFoundError(filename)
-
 
 
 import io
@@ -654,7 +655,7 @@ class OnDiskFileystem(Filesystem):
     def fix_directory(self):
         if self.directory[-1] not in ('/', '\\') : self.directory += '/'
 
-    def open(self, filename:str, create_new_file:bool = True) -> OnDiskFile:
+    def open(self, filename:str, create_new_file:bool = True, exclusive:bool = False) -> OnDiskFile:
         self.fix_directory()
         if create_new_file :
             try :
@@ -663,7 +664,7 @@ class OnDiskFileystem(Filesystem):
                 pass
 
         path = self.directory + filename + self.extension
-        file = os.fdopen(os.open(path, os.O_RDWR | (os.O_CREAT * create_new_file)), 'rb+')
+        file = os.fdopen(os.open(path, os.O_RDWR | (os.O_CREAT * create_new_file) | (os.O_EXCL * exclusive)), 'rb+')
         assert isinstance(file, io.BufferedRandom)
         assert file.seekable()
         assert file.writable()
@@ -941,9 +942,14 @@ class Landlord:
             # print(f'opening file {filename}')
             yield self.RentedFile(filename, file, self)
         finally :
+            self.file_cache.unpin(filename)
             # print(f'closing file {filename}')
             pass
 
+    # doesn't use the file cache but still uses the page cache
+    # **keyword args is a bad idea cuase it obscures types
+    def lease_file_unsafe(self, filename:str, **kwa):
+        return self.RentedFile(filename, self.fs.open(filename, **kwa), self)
 
 
 INTCONFIG = {"byteorder": "little", "signed": False}
@@ -1365,7 +1371,22 @@ class Database:
 
     def create_table(self, table:Table):
         raise NotImplementedError()
+    
+    def make_temporary_store(self, rows: Iterable[tuple], schema:list[Table.ColDef]) -> TemporaryStore:
+        raise NotImplementedError()
         
+    class TemporaryStore:
+        schema: list[Table.ColDef]
+
+        def retrieve_rows(self) -> Generator[tuple]:
+            raise NotImplementedError()
+
+        def deallocate(self):
+            raise NotImplementedError()
+
+        def __delete__(self, instance):
+            self.deallocate()
+
 class FilesystemDatabase(Database):
 
     landlord: Landlord 
@@ -1511,18 +1532,43 @@ class FilesystemDatabase(Database):
         
         return None
 
+    @staticmethod
+    def random_filename() -> str:
+        import secrets
+        return "tempfile_" + secrets.token_hex(16)
+    
+    def get_random_tempfile(self):
+        while True:
+            try:
+                file = self.landlord.lease_file_unsafe(FilesystemDatabase.random_filename(), exclusive=True)
+                return file
+            except FileExistsError:
+                pass
+
+    
+    def make_temporary_store(self, rows: Iterable[tuple], schema:list[Table.ColDef]) -> TemporaryFile:
+        
+        file = self.get_random_tempfile()
+        
+        store = LinearDatastore(file)
+
+        serializer = self.get_tuple_serializer(schema)
+        store.ovewrite_records(map(serializer, rows))
+
+        return self.TemporaryFile(store, self.get_tuple_deserializer(schema))
+
     @dataclass
-    class TemporaryStore:
-        rented_file: Landlord.RentedFile
+    class TemporaryFile(Database.TemporaryStore):
+        store: LinearDatastore
+        deserializer: Callable[[bytes], tuple] #weird upvalue stuff, gross
         deallocated: bool = False
 
-        @staticmethod
-        def from_rows(rows: Iterable[tuple], schema:list[Table.ColDef]) -> TemporaryStore:
-            pass
+        def retrieve_rows(self) -> Generator[tuple, None, None]:
+            yield from map(self.deserializer, self.store.iter_records())
 
         def deallocate(self):
-            if not deallocated : 
-                self.rented_file.remove()
+            if not self.deallocated : 
+                self.store.file.remove()
                 self.deallocated = True
 
         def __delete__(self, instance):
@@ -1551,7 +1597,24 @@ class MockDatabaseSchemaOnly(Database):
     def get_table_by_name(self, name:str) -> Table | None:        
         return next((x for x in self.mock_schema if x.name == name), None)
 
+    def create_table(self, table: Table):
+        if self.get_table_by_name(table.name) : raise TypeError(f"fable {table} already exists")
 
+    def read_rows_from_table(self, name: str, schema: list[Table.ColDef]) -> Generator[tuple, None, None]:
+        table = self.get_table_by_name(name) 
+        if not table : raise TypeError()
+        assert len(schema) == len(table.schema)
+        yield from []
+
+    def write_rows_to_table(self, name: str, rows: Iterable[tuple], schema: list[Table.ColDef]):
+        table = self.get_table_by_name(name) 
+        if not table : raise TypeError()
+        assert len(schema) == len(table.schema)
+        for row in rows:
+            assert len(row) == len(schema)
+        return
+
+    #TODO temporary store?
 
 class SQLContext:
 

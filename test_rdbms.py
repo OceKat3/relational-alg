@@ -810,7 +810,9 @@ def test_relational_basic():
             sql = ast(document)
             assert sql
             sql.typecheck()
-            root = sql.create_relational_guy()
+            root = sql.create_action()
+
+            assert isinstance(root, RelationalAlgebra.ComputeProjectRename)
 
             pprint(root)
 
@@ -897,6 +899,71 @@ def test_linear_datastore():
             datastore.ovewrite_records(records)
 
             assert_equal(list(datastore.iter_records()), records)
+
+# regression test to make sure files get unpinned
+def test_open_lots_of_files():
+    with filesystem_with_temporary_directory() as fs :
+        landlord = Landlord(fs)
+
+        for filename in 'abcdefghujklmnop': 
+            with landlord.lease_file(filename) as f :
+                f.write_page(0, b'a' * BLOCK_SIZE)
+
+        assert_equal(landlord.file_cache.pin_count, 0)
+        assert_equal(landlord.page_cache.pin_count, 0)
+
+
+
+def test_plan_lots_of_documents():
+    return
+    test_cases_abc = [
+        "SELECT b FROM A WHERE a>0 GROUP BY A.b",
+        "SELECT MAX(b) as m AGGREGATE FROM A WHERE a>0",
+        "SELECT 1+MAX(a)-MIN(a) as range AGGREGATE FROM A",
+        "SELECT COUNT(*) as n AGGREGATE FROM A ORDER BY COUNT(*)",
+    ]
+    
+    test_cases_emp = [
+        
+
+        "SELECT employees.eid, departments.did FROM employees, employee_departments, departments",
+        "SELECT eid, did FROM employees, employee_departments, departments",
+        "SELECT employees.name, managers.name AS manager_name FROM employees INNER JOIN employees AS managers ON employees.managerid = managers.eid",
+
+        'INSERT INTO employees (eid, managerid, name) VALUES (1 2 "asd") (2 3 "sadasdasdasdasd")',
+        'INSERT INTO employees (eid, managerid, name) VALUES (1, 2, "asd"), (2,3,"sadasdasdasdasd")',
+        'INSERT INTO employees (managerid, eid, name) VALUES (1 2 "asd") (2 3 "sadasdasdasdasd")',
+        'INSERT INTO employees (name, managerid, eid) VALUES ("asd", 2, 1)',
+        'INSERT INTO employees VALUES (1 2 "asd") (2 3 "sadasdasdasdasd")',
+        'INSERT INTO employees VALUES (1, 2, "asd"), (2,3,"sadasdasdasdasd")',
+    ]
+    
+    for document in test_cases_abc:
+        print(document)
+        with ExecutionContext.cur_database.set(ABC_DATABASE_SCHEMA) :
+            plan = unoptimized_plan(document)
+            plan.eval()
+
+    for document in test_cases_emp:
+        print(document)
+        with ExecutionContext.cur_database.set(COMPANY_DATABASE_SCHEMA) :
+            plan = unoptimized_plan(document)
+            plan.eval()
+
+import secrets
+def test_temp_store():
+    with filesystem_with_temporary_directory() as fs :
+        db = FilesystemDatabase(fs)
+
+        schema = [Table.ColDef('a', int), Table.ColDef('b', ('varchar', 64))]
+
+        tuples = [(random.randint(0,10000), secrets.token_urlsafe(24)) for x in range(1000)]
+
+        temporary_store = db.make_temporary_store(tuples, schema)
+        assert_equal (db.landlord.page_cache.pin_count, 0)
+        assert_equal (db.landlord.file_cache.pin_count, 0)
+
+        assert_equal(list(temporary_store.retrieve_rows()), tuples)
 
 
 
