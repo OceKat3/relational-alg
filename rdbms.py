@@ -1541,15 +1541,15 @@ class Expr:
 
     class ScalarExpression(ExpressionBase):
         def eval(self, *a, **kwa) -> int | float | str:
-            raise NotImplementedError()
+            raise NotImplementedError(self.__class__.__name__)
         def typecheck(self) -> type[int]|type[float]|type[str]|t_varchar:
-            raise NotImplementedError()
+            raise NotImplementedError(self.__class__.__name__)
 
     class BooleanExpression(ExpressionBase):
         def eval(self, *a, **kwa) -> bool:
-            raise NotImplementedError()
+            raise NotImplementedError(self.__class__.__name__)
         def typecheck(self) -> type[bool]:
-            raise NotImplementedError()
+            raise NotImplementedError(self.__class__.__name__)
         def selectivity(self) -> float:
             pass
 
@@ -2257,6 +2257,10 @@ class SQL:
 
             self.baked_index = index
 
+        def eval(self):
+            assert self.baked_index is not None
+            return ExpressionContext.get_tuple()[self.baked_index]
+
         def is_aggregation_valid(self:SQL.Attribute):
             return SQLContext.in_aggregate_function.get() ^ SQLContext.in_aggregate_query.get() ^ self.is_in_groupby()
             
@@ -2294,9 +2298,10 @@ class SQL:
             assert '.' not in self.col
 
             if self.table:
-                return next((i, c) for (i, c) in enumerate(cols) if c.name == self.anonymous_name)
-            else :
-                return next((i, c) for (i, c) in enumerate(cols) if c.name.split('.')[-1] == self.col) 
+                fully_qualified_match = next(((i, c) for (i, c) in enumerate(cols) if c.name == self.anonymous_name), None)
+                if fully_qualified_match:
+                    return fully_qualified_match
+            return next((i, c) for (i, c) in enumerate(cols) if c.name.split('.')[-1] == self.col) 
 
         def typecheck(self):
             table, col = self.resolve(SQLContext.tables.get())
@@ -2445,6 +2450,7 @@ class RelationalAlgebra:
             child_schema = self.operand.schema()
 
             return self.schema_cache
+        
         def to_iterator(self) -> Executor.TupleIterator:
             scalars = [x.value if isinstance(x, SQL.Select.Item) else x for x in self.output] 
 
