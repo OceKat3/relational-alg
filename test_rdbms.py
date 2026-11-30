@@ -977,6 +977,8 @@ def test_sorting_small():
             
             result1 = unoptimized_plan('SELECT a,b,c FROM abc ORDER BY a;').eval()
             assert_equal(result1, [(1,2,"e"), (2,0,"z"), (3,3,"c")])
+            result1 = unoptimized_plan('SELECT a,b,c FROM abc ORDER BY a DESC;').eval()
+            assert_equal(result1, list(reversed([(1,2,"e"), (2,0,"z"), (3,3,"c")])))
 
 
 test_sorting_small()

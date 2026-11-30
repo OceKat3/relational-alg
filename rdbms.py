@@ -2821,8 +2821,9 @@ class Executor:
             key = self.get_key_fn()
             tuples_with_keys = [(x, key(x)) for x in tuples]
 
-            for i in reversed(range(len(self.by))) :
-                tuples_with_keys = sorted(tuples_with_keys, key=lambda row : row[1][i] )
+            for i, item in reversed(list(enumerate(self.by))) :
+                order = item.order
+                tuples_with_keys = sorted(tuples_with_keys, key=lambda row : row[1][i], reverse= order=='DESC')
 
             return [x[0] for x in tuples_with_keys]
 
