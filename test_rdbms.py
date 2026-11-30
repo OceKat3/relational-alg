@@ -966,6 +966,21 @@ def test_temp_store():
         assert_equal(list(temporary_store.retrieve_rows()), tuples)
 
 
+def test_sorting_small():
+
+    with filesystem_with_temporary_directory() as dfs:
+        db = FilesystemDatabase(dfs)
+        with ExecutionContext.cur_database.set(db):
+            unoptimized_plan('CREATE TABLE abc (a NUM, b NUM, c VARCHAR(64))').eval()
+            
+            unoptimized_plan('INSERT INTO abc (a,b,c) VALUES (1 2 "e") (2 0 "z") (3 3 "c")').eval()
+            
+            result1 = unoptimized_plan('SELECT a,b,c FROM abc ORDER BY a;').eval()
+            assert_equal(result1, [(1,2,"e"), (2,0,"z"), (3,3,"c")])
+
+
+test_sorting_small()
+quit()
 
 # test runner
 if __name__ == "__main__":

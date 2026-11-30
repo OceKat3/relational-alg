@@ -962,3 +962,39 @@ which automatically closes all files at the end. But that's so much work so i pr
 
 Once temporary files are good to go, then i think external merge sort is the most straightforward to start with. I should also implement Limit while i'm at it because that seems trivial
 
+
+
+Okay I'm feeling pretty confident now that i have a really easy-to-use temporary file abstraction with lots of good properties.... i just don't know exactly how i'm gonna determine the memory budget. Maybe, for simplicity, i just say "no more than n tuples"?
+
+Huh, i guess i could use sys.getsizeof... but that's not going to be the same as the size of the tuples on disk:
+
+>>> sys.getsizeof((1,))
+56
+>>> sys.getsizeof((1,2))
+64
+>>> sys.getsizeof((1,2,3))
+72
+>>> sys.getsizeof((1,2,3,4))
+80
+
+Thats huge!!! my serializer would only save one of those tuples to like a handful of bytes. So i think i won't use sys.getsizeof, and i'll just use a tuple limit. 
+
+The reason i'm so confused about this is that the assignment says: 
+"
+    The memory budget
+
+    The whole plan gets B frames. B is given by --frames and is as small as 4 during grading. An operator that needs working memory requests a number of frames at open and holds no more than that.
+"
+
+but I can't count frames. So i'll just limit the number of tuples, and i'll be off by a constant coefficient. It probably makes sense to put that config in like ExecutionContext or something
+
+I'm also really excited to write external merge sort, i'm gonnaa drink a decaf coffee... i want a bit of a buzz but also i gotta be up at 9 tomorrow
+
+
+
+  File "/workspaces/relational-alg/rdbms.py", line 2414, in eval
+    assert self.baked_index is not None
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
+
+wooooww i can't believe i forgot to write all the baking calls... this bug is comming from order by but i'm gonna impleent a few more so it doesnt bite me in the ass again

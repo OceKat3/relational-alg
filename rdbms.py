@@ -1650,7 +1650,7 @@ class ExpressionContext:
 class ExecutionContext:
     cur_database: ContextVar[Database | None] = ContextVar('current_database', default=None)
 
-    memory_budget: ContextVar[int]
+    memory_budget_tuples: ContextVar[int] = ContextVar('execution_memory_budget', default=100)
 
     @staticmethod
     def database() -> Database:
@@ -2593,6 +2593,11 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
             return self.operand.schema()
+        def to_iterator(self) -> Executor.TupleIterator:
+            schema = self.schema()
+            with ExpressionContext.current_schema.set(schema):
+                self.predicate.bake_indices()
+            return Executor.Select(self.predicate, self.operand.to_iterator())
 
     @dataclass
     class ComputeProjectRename(RelationalGuy):
@@ -2634,6 +2639,12 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
             return self.operand.schema()
+        def to_iterator(self) -> Executor.TupleIterator:
+            schema = self.schema()
+            with ExpressionContext.current_schema.set(schema) :
+                for item in self.order_items :
+                    item.expr.bake_indices()
+            return Executor.Sort(self.operand.to_iterator(), schema, self.order_items)
 
     @dataclass
     class Limit(RelationalGuy):
@@ -2641,6 +2652,9 @@ class RelationalAlgebra:
         operand: RelationalAlgebra.RelationalGuy
         def schema(self):
             return self.operand.schema()
+
+        def to_iterator(self) -> Executor.TupleIterator:
+            return Executor.Limit(self.operand.to_iterator(), n)
 
     @dataclass
     class Aggregate(RelationalGuy):
@@ -2668,6 +2682,15 @@ class RelationalAlgebra:
             
             return out_schema
 
+        def to_iterator(self) -> Executor.TupleIterator:
+            schema = self.schema()
+            with ExpressionContext.current_schema.set(schema):
+                for expression, _ in self.select_items + ([self.having] if self.having else []) + self.orderby :
+                    expression.bake_indices()
+            
+            # return Executor.Aggregate()
+            pass
+
     @dataclass
     class Cross(RelationalGuy):
         left: RelationalAlgebra.RelationalGuy
@@ -2684,9 +2707,9 @@ class RelationalAlgebra:
             return self.left.schema() + self.right.schema()
 
 
+import operator
 class Executor:
 
-    
     class Executable:
         fs_log: Logging.FilesystemUsageTrace
         def __post_init__(self):
@@ -2741,8 +2764,16 @@ class Executor:
         def tuples(self): yield from []
 
     @dataclass
+    class Limit(TupleIterator):
+        operand: Executor.TupleIterator
+        n: int
+
+        def tuples(self):
+            yield from (x for x, _ in zip(self.operand.tuples(), range(self.n)))
+
+    @dataclass
     class Select(TupleIterator):
-        predicate: Expr.ScalarExpression
+        predicate: Expr.BooleanExpression | Expr.ScalarExpression
         source: Executor.TupleIterator
 
         def tuples(self):
@@ -2769,12 +2800,12 @@ class Executor:
     @dataclass
     class Sort(TupleIterator):
         source: Executor.TupleIterator
+        source_schema: list[Table.ColDef]
         by: list[SQL.Select.OrderByItem]
-
-        memory_budget_tuples:int
         
 
         #python has awesome builtin tuple comparison so the key is just another tuple
+        #python tuple comparison also happens to happen in the exact order I want????
         def get_key_fn(self):
             exprs = tuple(item.expr for item in self.by)
             def key(tup:tuple):
@@ -2784,8 +2815,59 @@ class Executor:
                 )
             return key
 
+        # https://discuss.python.org/t/reverse-multiple-string-sorting-via-key-function/103820
+
+        def sorted(self, tuples:list[tuple]):
+            key = self.get_key_fn()
+            tuples_with_keys = [(x, key(x)) for x in tuples]
+
+            for i in reversed(range(len(self.by))) :
+                tuples_with_keys = sorted(tuples_with_keys, key=lambda row : row[1][i] )
+
+            return [x[0] for x in tuples_with_keys]
+
+        def compare(self, tup1:tuple, tup2:tuple):
+            pass
+
+        def tuples(self) -> Generator[tuple]:
+
+            MEMORY_BUDGET = ExecutionContext.memory_budget_tuples.get()
+            db = ExecutionContext.database()
+            child_generator = self.source.tuples()
+
+            temporary_files = []
+            in_memory = []
+            try:
+                while True:
+                    for i in range(MEMORY_BUDGET):
+                        in_memory.append(next(child_generator))
+
+                    in_memory = self.sorted(in_memory)
+                    temporary_files.append(db.make_temporary_store(in_memory, self.source_schema))
+
+            except StopIteration:
+                pass
+
+            in_memory = self.sorted(in_memory)
+
+            while len(temporary_files) > 0 :
+                raise NotImplementedError()
+            
+            yield from in_memory
         
-                    
+
+
+    class HashAggregate(TupleIterator):
+        key: Callable[[tuple], tuple] | None
+
+        def tuples(self) -> Generator[tuple, None, None]:
+            pass
+
+    class SortAggregate(TupleIterator):
+        key: Callable[[tuple], tuple] | None
+
+        def tuples(self) -> Generator[tuple, None, None]:
+            pass
 
     class HashJoin(TupleIterator):
         left: Executor.TupleIterator
@@ -2821,12 +2903,12 @@ class Executor:
             
 
 
-@dataclass
-class Relation:
-    cols: list[str]
-    data: list[list[str | int | float]]
+# @dataclass
+# class Relation:
+#     cols: list[str]
+#     data: list[list[str | int | float]]
 
-    _column_lookup: dict[str, int]
+#     _column_lookup: dict[str, int]
 
 #     def __init__(self, cols:list[str], data:list[list[str|int|float]]) -> None:
 #         self.cols = cols
@@ -2879,24 +2961,24 @@ class Relation:
 
 from itertools import chain
 
-def match_attribute_name_to_tuples(attribute_name:str, bound_tuples:list[BoundTuple]) -> list[tuple[int,int]]:
+# def match_attribute_name_to_tuples(attribute_name:str, bound_tuples:list[BoundTuple]) -> list[tuple[int,int]]:
 
-    def match_one_tuple(bound_tuple:BoundTuple) :
-        for colname in bound_tuple.table.cols :
-            if colname == attribute_name or colname.split('.')[-1] == attribute_name :
-                yield bound_tuple.table._column_lookup[colname]
+#     def match_one_tuple(bound_tuple:BoundTuple) :
+#         for colname in bound_tuple.table.cols :
+#             if colname == attribute_name or colname.split('.')[-1] == attribute_name :
+#                 yield bound_tuple.table._column_lookup[colname]
 
-    if len(bound_tuples) == 2 :
-        if attribute_name.startswith('left.') :
-            return [(0, j) for _, j in match_attribute_name_to_tuples(attribute_name.split('.')[-1], [bound_tuples[0]])]
-        if attribute_name.startswith('right.') :
-            return [(1, j) for _, j in match_attribute_name_to_tuples(attribute_name.split('.')[-1], [bound_tuples[1]])]
+#     if len(bound_tuples) == 2 :
+#         if attribute_name.startswith('left.') :
+#             return [(0, j) for _, j in match_attribute_name_to_tuples(attribute_name.split('.')[-1], [bound_tuples[0]])]
+#         if attribute_name.startswith('right.') :
+#             return [(1, j) for _, j in match_attribute_name_to_tuples(attribute_name.split('.')[-1], [bound_tuples[1]])]
 
-    def iter_matches():
-        for i, t in enumerate(bound_tuples) :
-            yield from map(lambda j : (i,j), match_one_tuple(t))
+#     def iter_matches():
+#         for i, t in enumerate(bound_tuples) :
+#             yield from map(lambda j : (i,j), match_one_tuple(t))
 
-    return list(iter_matches())
+#     return list(iter_matches())
 
 # @dataclass
 # class NamedAttribute(ScalarExpression):
@@ -3057,21 +3139,21 @@ def match_attribute_name_to_tuples(attribute_name:str, bound_tuples:list[BoundTu
 #             self.right.eval(*a, **kwa)
 #         )
 
-def strip_table_prefixes(relation:Relation) -> Relation :
-    stripped = Relation(
-        cols = [col.split('.')[-1] for col in relation.cols],
-        data = relation.data
-    )
-    if len(set(stripped.cols)) < len(stripped.cols) :
-        raise NameError(f'Schema ambiguity after removing relation prefixes: {', '.join(relation.cols)}')
-    return stripped
+# def strip_table_prefixes(relation:Relation) -> Relation :
+#     stripped = Relation(
+#         cols = [col.split('.')[-1] for col in relation.cols],
+#         data = relation.data
+#     )
+#     if len(set(stripped.cols)) < len(stripped.cols) :
+#         raise NameError(f'Schema ambiguity after removing relation prefixes: {', '.join(relation.cols)}')
+#     return stripped
 
-def check_shared_columns(r1:Relation, r2:Relation, verb:str):
-    colset1 = set(r1.cols)
-    colset2 = set(r2.cols)
+# def check_shared_columns(r1:Relation, r2:Relation, verb:str):
+#     colset1 = set(r1.cols)
+#     colset2 = set(r2.cols)
 
-    if colset1 != colset2 :
-        raise TypeError(f'Cannot perform {verb}: schemas do not match. left: {colset1}, right: {colset2}')
+#     if colset1 != colset2 :
+#         raise TypeError(f'Cannot perform {verb}: schemas do not match. left: {colset1}, right: {colset2}')
 
 # def union(self, r1:Relation, r2:Relation) -> Relation:
 
