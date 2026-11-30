@@ -1794,8 +1794,8 @@ class SQL:
 
         def create_action(self) -> RelationalAlgebra.Action :
             raise NotImplementedError(self.__class__.__name__)
-        def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
-            raise NotImplementedError(self.__class__.__name__)
+        # def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
+        #     raise NotImplementedError(self.__class__.__name__)
 
     @dataclass
     class ChainStatements(SQLNode):
@@ -1817,6 +1817,9 @@ class SQL:
         def create_action(self) -> RelationalAlgebra.Action:
             return self.create_relational_guy()
         
+        def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
+            raise NotImplementedError(self.__class__.__name__)
+    
     @dataclass
     class Select(Query):
         items: list[Item | SQL.Attribute] | Literal['*']
@@ -2201,7 +2204,8 @@ class SQL:
                             raise TypeError(f'string exceeds the size limit of VARCHAR({coldef.type[1]}): "{item.val}" ')
         
         def create_action(self) -> RelationalAlgebra.Action:
-            return RelationalAlgebra.Wrap(Executor.InsertInto())
+            assert self.into_table, 'sql statement needs to be typechecked before creating an action'
+            return RelationalAlgebra.Wrap(Executor.InsertInto(self.into_table, self.data))
                 
             
     @dataclass
@@ -2228,7 +2232,7 @@ class SQL:
             return Table(self.tablename, self.coldefs)
 
         def create_action(self) -> RelationalAlgebra.Action:
-            return RelationalAlgebra.Wrap(Executor.CreateTable())
+            return RelationalAlgebra.Wrap(Executor.CreateTable(Table(self.tablename, self.coldefs)))
         
     @dataclass
     class Attribute(Expr.ScalarExpression):
@@ -2243,7 +2247,7 @@ class SQL:
             else:
                 return any(x for x in SQLContext.aggregated_attributes.get() if x.col == self.col)
 
-        def bake(self):
+        def bake_indices(self):
             schema = ExpressionContext.get_schema()
 
             try :
@@ -2403,7 +2407,7 @@ class RelationalAlgebra:
             raise NotImplementedError()
 
         def to_iterator(self) -> Executor.TupleIterator :
-            raise NotImplementedError()    
+            raise NotImplementedError(self.__class__.__name__)
 
         def to_executable(self) -> Executor.Executable:
             return Executor.Query(self.to_iterator())
@@ -2441,6 +2445,16 @@ class RelationalAlgebra:
             child_schema = self.operand.schema()
 
             return self.schema_cache
+        def to_iterator(self) -> Executor.TupleIterator:
+            scalars = [x.value if isinstance(x, SQL.Select.Item) else x for x in self.output] 
+
+            with ExpressionContext.current_schema.set(self.schema()):
+                for s in scalars: s.bake_indices()
+
+            return Executor.ProjectCompute(
+                scalars,
+                self.operand.to_iterator()
+            )
 
     @dataclass
     class RenameRelation(RelationalGuy):
@@ -2513,16 +2527,24 @@ class RelationalAlgebra:
 
 class Executor:
 
+    
     class Executable:
-        def eval_repl(self):
-            raise NotImplementedError()
+        fs_log: Logging.FilesystemUsageTrace
+        def __post_init__(self):
+            self.fs_log = Logging.FilesystemUsageTrace()
 
-    class TupleIterator:
+        def eval_repl(self):
+            self.eval()
+            print(f"{self.fs_log.page_reads} pages read, {self.fs_log.page_writes} pages written")
+        
+        def eval(self):
+            raise NotImplementedError(self.__class__.__name__)
+
+    class TupleIterator(Executable):
         tuples_out: int = 0
         comparisons: int = 0
-        fs_log: Logging.FilesystemUsageTrace
-        def __init__(self) -> None:
-            self.fs_log = Logging.FilesystemUsageTrace()
+
+        def eval_repl(self): raise NotImplementedError(self.__class__.__name__)
 
         def tuples(self) -> Generator[tuple]:
             raise NotImplementedError()
@@ -2533,7 +2555,10 @@ class Executor:
 
         def eval_repl(self):
             # TODO table style printing
-            pprint(list(self.tuples.tuples()))
+            pprint(self.eval())
+
+        def eval(self):
+            return list(self.tuples.tuples())
 
     @dataclass
     class ReturnLast(Executable):
@@ -2613,14 +2638,26 @@ class Executor:
     
 
     @dataclass
-    class InsertInto:
-        tablename: str
+    class InsertInto(Executable):
+        table: Table
         data: list[list[Expr.ScalarExpression]]
 
+        def eval(self):
+            data_generator = (tuple(item.eval() for item in row) for row in self.data)
+
+            db = ExecutionContext.database()
+            with Logging.attribute_io(self.fs_log):
+                db.write_rows_to_table(self.table.name, data_generator, self.table.schema)
+
+
     @dataclass
-    class CreateTable:
+    class CreateTable(Executable):
         table: Table
 
+        def eval(self):
+            db = ExecutionContext.database()
+            with Logging.attribute_io(self.fs_log):
+                db.create_table(self.table)
 
             
 

@@ -850,7 +850,29 @@ def test_database_create_and_write_tuples():
             assert_equal(set(db.read_rows_from_table('a', table_a.schema)), set(rows))
 
 
+def unoptimized_plan(query: str):
 
+    sql = ast(query)
+    assert sql
+    sql.typecheck()
+    action = sql.create_action()
+    plan = action.to_executable()
+
+    return plan
+
+def test_database_e2e_simple():
+
+    with filesystem_with_temporary_directory() as dfs:
+        db = FilesystemDatabase(dfs)
+        with ExecutionContext.cur_database.set(db):
+            unoptimized_plan('CREATE TABLE abc (a NUM, b NUM, c VARCHAR(64))').eval()
+            unoptimized_plan('INSERT INTO abc (a,b,c) VALUES (1 2 "asdasdasdasd") (2 3 "12345")').eval()
+            result = unoptimized_plan('SELECT a,b,c FROM abc;').eval()
+
+            pprint(result)
+
+test_database_e2e_simple()
+quit()
 
 # test runner
 if __name__ == "__main__":
