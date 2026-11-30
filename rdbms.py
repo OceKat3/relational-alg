@@ -1554,7 +1554,7 @@ class FilesystemDatabase(Database):
 
         serializer = self.get_tuple_serializer(schema)
         store.ovewrite_records(map(serializer, rows))
-
+        
         return self.TemporaryFile(store, self.get_tuple_deserializer(schema))
 
     @dataclass
@@ -2827,34 +2827,98 @@ class Executor:
 
             return [x[0] for x in tuples_with_keys]
 
+        # are they in the right order?
         def compare(self, tup1:tuple, tup2:tuple):
-            pass
 
+            for item in self.by :
+
+                ExpressionContext.current_tuple.set(tup1)
+                key1 = item.expr.eval()
+                ExpressionContext.current_tuple.set(tup2)
+                key2 = item.expr.eval()
+
+                if key1 == key2 : continue
+
+                return (key1 < key2) ^ (item.order=='DESC') #type: ignore
+            return 
+
+        def merge(self, in1:Iterable[tuple], in2:Iterable[tuple]) -> Generator[tuple]:
+            in1 = iter(in1)
+            in2 = iter(in2)
+            tup1: tuple
+            tup2: tuple
+
+            try :
+                tup1 = next(in1)
+            except StopIteration:
+                yield from in2
+                return
+
+            try :
+                tup2 = next(in2)
+            except StopIteration:
+                yield from in1
+                return
+
+            
+            while True:
+                try :
+                    while self.compare(tup1, tup2):
+                        yield tup1
+                        tup1 = next(in1)
+                except StopIteration:
+                    yield from in2
+                    return
+
+                try :
+                    while not self.compare(tup1, tup2):
+                        yield tup2
+                        tup2 = next(in2)
+                except StopIteration:
+                    yield from in1
+                    return
+
+        
         def tuples(self) -> Generator[tuple]:
-
+            
             MEMORY_BUDGET = ExecutionContext.memory_budget_tuples.get()
             db = ExecutionContext.database()
             child_generator = self.source.tuples()
 
-            temporary_files = []
-            in_memory = []
-            try:
-                while True:
-                    for i in range(MEMORY_BUDGET):
-                        in_memory.append(next(child_generator))
+            with Logging.attribute_io(self.fs_log):
+                temporary_files:list[Database.TemporaryStore] = []
+                in_memory = []
+                try:
+                    while True:
+                        in_memory = []
+                        for i in range(MEMORY_BUDGET):
+                            in_memory.append(next(child_generator))
 
-                    in_memory = self.sorted(in_memory)
-                    temporary_files.append(db.make_temporary_store(in_memory, self.source_schema))
+                        in_memory = self.sorted(in_memory)
+                        print(f'creating temporary file with {len(in_memory)} rows')
+                        temporary_files.append(db.make_temporary_store(in_memory, self.source_schema))
 
-            except StopIteration:
-                pass
+                except StopIteration:
+                    pass
 
-            in_memory = self.sorted(in_memory)
+                in_memory = self.sorted(in_memory)
 
-            while len(temporary_files) > 0 :
-                raise NotImplementedError()
-            
-            yield from in_memory
+                while len(temporary_files) > 1 :
+                    # i think this is really clever :3
+                    file1 = temporary_files.pop(0)
+                    file2 = temporary_files.pop(0)
+                    newfile = db.make_temporary_store(
+                        self.merge(file1.retrieve_rows(),file2.retrieve_rows()), 
+                        self.source_schema
+                    )
+                    file1.deallocate()
+                    file2.deallocate()
+                    temporary_files.append(newfile)
+
+                if len(temporary_files) == 1:
+                    yield from self.merge(temporary_files[0].retrieve_rows(), in_memory)
+                else:
+                    yield from in_memory
         
 
 

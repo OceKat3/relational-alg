@@ -998,3 +998,9 @@ I'm also really excited to write external merge sort, i'm gonnaa drink a decaf c
 AssertionError
 
 wooooww i can't believe i forgot to write all the baking calls... this bug is comming from order by but i'm gonna impleent a few more so it doesnt bite me in the ass again
+
+Tests passing!!!! external sort isn't done but i'm glad in memory sort works. I'm gonna make change to the test to make it break again, because i'm not testing SORT BY DESC yet, just ascending
+
+
+
+WOah, it's a little late to be learning this, but it turns out earley parsing sucks for huge strings... i tried running a test on like a 10 thousand tuples in an INSERT statement and the earley parser slowed to a crawl... that's a pretty big limitation

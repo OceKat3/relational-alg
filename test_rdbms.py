@@ -965,6 +965,19 @@ def test_temp_store():
 
         assert_equal(list(temporary_store.retrieve_rows()), tuples)
 
+def test_temp_store_100_integers():
+    with filesystem_with_temporary_directory() as fs :
+        db = FilesystemDatabase(fs)
+
+        schema = [Table.ColDef('a', int)]
+
+        tuples = [(x,) for x in range(100)]
+
+        temporary_store = db.make_temporary_store(tuples, schema)
+        assert_equal (db.landlord.page_cache.pin_count, 0)
+        assert_equal (db.landlord.file_cache.pin_count, 0)
+
+        assert_equal(list(temporary_store.retrieve_rows()), tuples)
 
 def test_sorting_small():
 
@@ -980,8 +993,41 @@ def test_sorting_small():
             result1 = unoptimized_plan('SELECT a,b,c FROM abc ORDER BY a DESC;').eval()
             assert_equal(result1, list(reversed([(1,2,"e"), (2,0,"z"), (3,3,"c")])))
 
+def test_sorting_big_one_col():
 
-test_sorting_small()
+    with filesystem_with_temporary_directory() as dfs:
+        db = FilesystemDatabase(dfs)
+        with ExecutionContext.cur_database.set(db):
+            unoptimized_plan('CREATE TABLE onecol (a NUM)').eval()
+            data = [100-x for x in range(100)]
+            unoptimized_plan(f'INSERT INTO onecol (a) VALUES {' '.join([f'({x})' for x in data])}').eval()
+            
+            result1 = unoptimized_plan('SELECT a FROM onecol ORDER BY a ASC;').eval()
+            # assert_equal(result1, sorted((x,) for x in data))
+
+def test_iterator_merge_implementation():
+
+    with filesystem_with_temporary_directory() as dfs:
+        db = FilesystemDatabase(dfs)
+        with ExecutionContext.cur_database.set(db):
+            data = [(x,) for x in range(5)]
+            data2 = [(x,) for x in range(5,10)]
+            
+            sort = rdbms.Executor.Sort(
+                source=rdbms.Executor.OneEmptyRow(),
+                source_schema=[Table.ColDef('', int)],
+                by=[SQL.Select.OrderByItem(order='ASC', expr=SQL.Attribute('', baked_index=0))]
+            )
+
+            assert_equal(
+                list(sort.merge(data, data2)),
+                sorted(data+data2)
+            )
+            
+test_iterator_merge_implementation()
+quit()
+test_temp_store_100_integers()
+test_sorting_big_one_col()
 quit()
 
 # test runner
