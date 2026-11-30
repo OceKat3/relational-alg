@@ -1794,7 +1794,8 @@ class SQL:
 
         def create_action(self) -> RelationalAlgebra.Action :
             raise NotImplementedError(self.__class__.__name__)
-        def create_relational_guy(self) -> RelationalAlgebra.
+        def create_relational_guy(self) -> RelationalAlgebra.RelationalGuy:
+            raise NotImplementedError(self.__class__.__name__)
 
     @dataclass
     class ChainStatements(SQLNode):
@@ -1810,7 +1811,7 @@ class SQL:
             return RelationalAlgebra.ReturnLast([x.create_action() for x in self.statements]) 
 
     class Query(SQLNode):
-        def typecheck(self) -> list[Table.ColDef]:
+        def typecheck(self) -> list[Table.ColDef] | Table:
             raise NotImplementedError()
         
         def create_action(self) -> RelationalAlgebra.Action:
@@ -2078,11 +2079,14 @@ class SQL:
         query: SQL.Query
         rename: str
 
-        def typecheck(self) -> list[Table.ColDef]:
+        def typecheck(self) -> Table:
             assert self.rename is not None
             #no correlated subqueries
             with SQLContext.tables.set([]) :
-                return self.query.typecheck()
+                child_result = self.query.typecheck()
+                if isinstance(child_result, Table) : 
+                    return Table(self.rename, child_result.schema)
+                return Table(self.rename, child_result)
                 
         @property
         def name(self) : 
@@ -2116,13 +2120,13 @@ class SQL:
         left_table_name:str | None = None
 
         # mutates state of columns in the left table
-        def compute_table(self, left_table: Table):
+        def compute_table(self, left_table: Table) -> Table:
             self.left_table_name = left_table.name
             self.cols_in_common = []
 
-            right_schema = self.joinee.typecheck()
+            right_table = self.joinee.typecheck()
             left = dict((c.name, c) for c in left_table.schema)
-            right = dict((c.name, c) for c in right_schema)
+            right = dict((c.name, c) for c in right_table.schema)
 
             key_overlap = set(left.keys()).intersection(right.keys())
 
@@ -2138,7 +2142,7 @@ class SQL:
                 left[shared_colname].hidden = True
                 right[shared_colname].type = resultant_type
             
-            return right_schema
+            return right_table
 
         def typecheck(self):
             return []
@@ -2231,12 +2235,23 @@ class SQL:
         col: str
         table: str | None = None
 
+        baked_index: int | None = None
+
         def is_in_groupby(self):
             if self.table :
                 return any(x for x in SQLContext.aggregated_attributes.get() if x.table == self.table and x.col == self.col)
             else:
                 return any(x for x in SQLContext.aggregated_attributes.get() if x.col == self.col)
-    
+
+        def bake(self):
+            schema = ExpressionContext.get_schema()
+
+            try :
+                index, coldef = self.resolve_anonymous(schema)
+            except StopIteration as e:
+                raise TypeError(f"could not find '{self.table}'.'{self.col}' in this context: {schema}") from e
+
+            self.baked_index = index
 
         def is_aggregation_valid(self:SQL.Attribute):
             return SQLContext.in_aggregate_function.get() ^ SQLContext.in_aggregate_query.get() ^ self.is_in_groupby()
@@ -2318,8 +2333,8 @@ class SQL:
 
     @dataclass
     class SetOperator(Query):
-        left: SQL.Query
-        right: SQL.Query
+        left: SQL.Select
+        right: SQL.Select | SQL.SetOperator
         operator: Literal['UNION'] | Literal['UNION ALL'] | Literal['INTERSECT'] | Literal['EXCEPT']
 
         shared_cols: list[Table.ColDef] | None = None
@@ -2468,9 +2483,9 @@ class RelationalAlgebra:
         def schema(self):
             child_schema = self.operand.schema()
 
-            out_schema = []
+            out_schema:list[Table.ColDef] = []
             try :
-                out_schema += [attribute.resolve_anonymous(child_schema) for attribute in self.by]
+                out_schema += [attribute.resolve_anonymous(child_schema)[1] for attribute in self.by]
             except StopIteration :
                 raise TypeError(f'could not find one of these columns: {self.by} in the context {[x.name for x in child_schema]}')
             out_schema += [x[1] for x in self.select_items]
